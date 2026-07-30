@@ -18,6 +18,7 @@ const GRID_COLOR: [f32; 4] = [0.79, 0.81, 0.84, 1.0];
 const HEADER_BORDER_COLOR: [f32; 4] = [0.62, 0.65, 0.69, 1.0];
 const SELECTION_FILL_COLOR: [f32; 4] = [0.90, 0.95, 1.0, 1.0];
 const SELECTION_BORDER_COLOR: [f32; 4] = [0.12, 0.42, 0.82, 1.0];
+const CARET_COLOR: [f32; 4] = [0.08, 0.12, 0.18, 1.0];
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -45,7 +46,8 @@ pub(crate) struct GridRenderer {
     vertex_buffer: wgpu::Buffer,
     vertex_buffer_capacity: u64,
     vertices: Vec<Vertex>,
-    vertex_count: u32,
+    base_vertex_count: u32,
+    caret_vertex_count: u32,
 }
 
 impl GridRenderer {
@@ -91,7 +93,8 @@ impl GridRenderer {
             vertex_buffer,
             vertex_buffer_capacity: INITIAL_VERTEX_BUFFER_SIZE,
             vertices: Vec::new(),
-            vertex_count: 0,
+            base_vertex_count: 0,
+            caret_vertex_count: 0,
         }
     }
 
@@ -102,9 +105,11 @@ impl GridRenderer {
         sheet: &dyn SheetView,
         viewport: &Viewport,
         visible: VisibleRange,
+        caret: Option<Rect>,
     ) {
         self.vertices.clear();
-        self.vertex_count = 0;
+        self.base_vertex_count = 0;
+        self.caret_vertex_count = 0;
         if viewport.width <= 0.0 || viewport.height <= 0.0 {
             return;
         }
@@ -229,7 +234,12 @@ impl GridRenderer {
             );
         }
 
-        self.vertex_count = self.vertices.len().try_into().unwrap_or(u32::MAX);
+        self.base_vertex_count = self.vertices.len().try_into().unwrap_or(u32::MAX);
+        if let Some(caret) = caret.and_then(|caret| caret.intersection(body)) {
+            self.push_rect(caret, CARET_COLOR, viewport);
+        }
+        let total_vertex_count = self.vertices.len().try_into().unwrap_or(u32::MAX);
+        self.caret_vertex_count = total_vertex_count.saturating_sub(self.base_vertex_count);
         let bytes = bytemuck::cast_slice(&self.vertices);
         let required = bytes.len() as u64;
         if required > self.vertex_buffer_capacity {
@@ -243,12 +253,22 @@ impl GridRenderer {
     }
 
     pub(crate) fn render<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
-        if self.vertex_count == 0 {
+        if self.base_vertex_count == 0 {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
+        pass.draw(0..self.base_vertex_count, 0..1);
+    }
+
+    pub(crate) fn render_caret<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        if self.caret_vertex_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        let start = self.base_vertex_count;
+        pass.draw(start..start + self.caret_vertex_count, 0..1);
     }
 
     fn push_border(

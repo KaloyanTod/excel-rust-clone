@@ -43,6 +43,39 @@ const DEVICE_OUT_OF_MEMORY: u8 = 4;
 const HEADER_TEXT_COLOR: [u8; 3] = [54, 60, 70];
 const CELL_TEXT_COLOR: [u8; 3] = [28, 32, 38];
 
+/// Text-editor overlay rendered in the active cell for one frame.
+///
+/// The caret index is a byte offset into `text`. Out-of-range offsets and
+/// offsets inside a UTF-8 code point are clamped to the preceding valid
+/// boundary. Spreadsheet editing is single-line in this milestone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorRenderState<'a> {
+    /// Editor text that replaces the active cell's stored value.
+    pub text: &'a str,
+    /// Byte offset at which the caret is drawn.
+    pub caret_byte_index: usize,
+    /// Whether the caret is visible during this blink phase.
+    pub caret_visible: bool,
+}
+
+impl<'a> EditorRenderState<'a> {
+    /// Creates editor render state with an explicitly positioned caret.
+    #[must_use]
+    pub const fn new(text: &'a str, caret_byte_index: usize, caret_visible: bool) -> Self {
+        Self {
+            text,
+            caret_byte_index,
+            caret_visible,
+        }
+    }
+
+    /// Creates editor render state with the caret after all editor text.
+    #[must_use]
+    pub const fn caret_at_end(text: &'a str, caret_visible: bool) -> Self {
+        Self::new(text, text.len(), caret_visible)
+    }
+}
+
 /// Custom GPU renderer for a sparse spreadsheet view.
 ///
 /// The renderer retains its surface, pipelines, glyph atlas, and reusable GPU
@@ -158,8 +191,8 @@ impl SpreadsheetRenderer {
 
     /// Draws the visible sheet and optional in-cell editor buffer.
     ///
-    /// `viewport` uses logical pixels; `editor_text`, when present, replaces
-    /// the stored value drawn in the active cell for this frame.
+    /// `viewport` uses logical pixels; `editor`, when present, replaces the
+    /// stored value drawn in the active cell and optionally draws its caret.
     ///
     /// # Errors
     ///
@@ -170,7 +203,7 @@ impl SpreadsheetRenderer {
         &mut self,
         sheet: &'a dyn SheetView,
         viewport: &Viewport,
-        editor_text: Option<&'a str>,
+        editor: Option<EditorRenderState<'a>>,
     ) -> Result<(), RenderError> {
         if let Some(error) = self.take_device_error() {
             return Err(error);
@@ -198,10 +231,8 @@ impl SpreadsheetRenderer {
         };
 
         let visible = visible_range(sheet, viewport);
-        self.grid
-            .prepare(&self.device, &self.queue, sheet, viewport, visible);
-        let text_items = collect_text_items(sheet, viewport, visible, editor_text);
-        self.text.prepare(
+        let text_items = collect_text_items(sheet, viewport, visible, editor);
+        let caret = self.text.prepare(
             &self.device,
             &self.queue,
             self.surface_config.width,
@@ -209,6 +240,8 @@ impl SpreadsheetRenderer {
             viewport.scale_factor,
             &text_items,
         )?;
+        self.grid
+            .prepare(&self.device, &self.queue, sheet, viewport, visible, caret);
 
         let view = frame
             .texture
@@ -242,6 +275,7 @@ impl SpreadsheetRenderer {
             });
             self.grid.render(&mut pass);
             self.text.render(&mut pass)?;
+            self.grid.render_caret(&mut pass);
         }
 
         self.queue.submit(Some(encoder.finish()));
@@ -321,7 +355,7 @@ fn collect_text_items<'a>(
     sheet: &'a dyn SheetView,
     viewport: &Viewport,
     visible: VisibleRange,
-    editor_text: Option<&'a str>,
+    editor: Option<EditorRenderState<'a>>,
 ) -> Vec<TextItem<'a>> {
     let body = grid_body_rect(viewport);
     let column_header_clip = Rect {
@@ -375,21 +409,27 @@ fn collect_text_items<'a>(
                 continue;
             };
 
-            let text = if position == active {
-                editor_text
-                    .map(Cow::Borrowed)
-                    .or_else(|| cell_text(sheet, position))
+            let (text, caret_byte_index) = if position == active {
+                if let Some(editor) = editor {
+                    (
+                        Some(Cow::Borrowed(editor.text)),
+                        editor.caret_visible.then_some(editor.caret_byte_index),
+                    )
+                } else {
+                    (cell_text(sheet, position), None)
+                }
             } else {
-                cell_text(sheet, position)
+                (cell_text(sheet, position), None)
             };
             if let Some(text) = text
-                && !text.is_empty()
+                && (!text.is_empty() || caret_byte_index.is_some())
             {
                 items.push(TextItem {
                     text,
                     rect,
                     clip,
                     color: CELL_TEXT_COLOR,
+                    caret_byte_index,
                 });
             }
         }

@@ -45,14 +45,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Controls
 
 - Click a cell to select it.
+- Drag any vertical cell border or column-header divider to resize that column. Drag any horizontal
+  cell border or row-header divider to resize that row. The resize cursor is available throughout
+  the main grid, and geometry updates continuously during the drag; Escape restores the old size.
+- Double-click a cell or press F2 to edit its existing contents. A blinking in-cell caret marks the
+  insertion point at the end of the value.
 - Use the arrow keys to move the active cell.
 - Scroll vertically with the mouse wheel.
 - Use a native horizontal wheel/trackpad gesture to scroll horizontally, or hold Shift while
   scrolling vertically.
-- Press Enter to begin editing the selected cell.
 - Type printable text to replace the selected cell and begin editing.
 - While editing, Backspace removes the last character and Escape cancels the edit.
 - Press Enter while editing to commit the value and move down one row.
+- Press Enter while not editing to move down one row.
 - An empty committed editor clears the cell.
 
 ## Virtual rendering
@@ -67,9 +72,11 @@ atlases, and buffers are retained; dynamic buffers grow only when a larger viewp
 ## Current limitations
 
 This milestone intentionally has one worksheet, plain cell values, fixed visual styling, and a
-minimal in-cell editor without a caret or text selection. It has no Ribbon, menus, formulas,
-dependency graph, Lua, clipboard support, undo/redo, merged cells, file-format support, plugins,
-networking, databases, or printing.
+minimal append-at-end in-cell editor without caret movement or text selection. Row heights and
+column widths can be changed by dragging their borders in either the grid or headers, but there is
+no automatic fit command or independent per-cell sizing because spreadsheet cells inherit both
+dimensions. It has no Ribbon, menus, formulas, dependency graph, Lua, clipboard support, undo/redo,
+merged cells, file-format support, plugins, networking, databases, or printing.
 
 The separation is deliberately narrow rather than speculative: future formula, Lua, and file
 format work can extend or feed the graphics-independent model; future Ribbon commands can invoke

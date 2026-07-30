@@ -15,6 +15,9 @@ pub const COLUMN_HEADER_HEIGHT: f32 = 24.0;
 /// Number of cells included beyond each edge of an otherwise visible range.
 pub const OVERSCAN_CELLS: u32 = 1;
 
+/// Distance on either side of a header separator that starts a resize drag.
+pub const RESIZE_HIT_TOLERANCE: f32 = 4.0;
+
 /// The default layout used by the convenience geometry functions.
 pub const DEFAULT_GRID_LAYOUT: GridLayout = GridLayout {
     row_header_width: ROW_HEADER_WIDTH,
@@ -188,6 +191,15 @@ pub struct ScrollOffset {
     pub x: f64,
     /// Vertical scroll offset.
     pub y: f64,
+}
+
+/// A row or column whose trailing header separator can be dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    /// Resize the height of the zero-based row.
+    Row(u32),
+    /// Resize the width of the zero-based column.
+    Column(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -443,6 +455,84 @@ pub fn hit_test_cell_with_layout(
     })
 }
 
+/// Finds a resize handle near a visible row or column separator.
+///
+/// Separators are interactive in both the headers and the main cell grid. The
+/// returned index identifies the row above a horizontal separator or the
+/// column to the left of a vertical separator.
+#[must_use]
+pub fn hit_test_resize_handle(
+    sheet: &dyn SheetView,
+    mouse_x: f32,
+    mouse_y: f32,
+    viewport: &Viewport,
+) -> Option<ResizeHandle> {
+    hit_test_resize_handle_with_layout(
+        sheet,
+        mouse_x,
+        mouse_y,
+        viewport,
+        DEFAULT_GRID_LAYOUT,
+        RESIZE_HIT_TOLERANCE,
+    )
+}
+
+/// Finds a resize handle using a particular grid layout and hit tolerance.
+#[must_use]
+pub fn hit_test_resize_handle_with_layout(
+    sheet: &dyn SheetView,
+    mouse_x: f32,
+    mouse_y: f32,
+    viewport: &Viewport,
+    layout: GridLayout,
+    tolerance: f32,
+) -> Option<ResizeHandle> {
+    let body = grid_body_rect_with_layout(viewport, layout);
+    let tolerance = finite_non_negative(tolerance);
+
+    let column_header = Rect {
+        x: body.x,
+        y: 0.0,
+        width: body.width,
+        height: body.y,
+    };
+    if column_header.contains(mouse_x, mouse_y) {
+        let sheet_x = usable_scroll(viewport.scroll_x) + f64::from(mouse_x) - f64::from(body.x);
+        return resize_boundary_at_offset(sheet, Axis::Column, sheet_x, tolerance)
+            .map(|hit| ResizeHandle::Column(hit.resized_index));
+    }
+
+    let row_header = Rect {
+        x: 0.0,
+        y: body.y,
+        width: body.x,
+        height: body.height,
+    };
+    if row_header.contains(mouse_x, mouse_y) {
+        let sheet_y = usable_scroll(viewport.scroll_y) + f64::from(mouse_y) - f64::from(body.y);
+        return resize_boundary_at_offset(sheet, Axis::Row, sheet_y, tolerance)
+            .map(|hit| ResizeHandle::Row(hit.resized_index));
+    }
+
+    if body.contains(mouse_x, mouse_y) {
+        let sheet_x = usable_scroll(viewport.scroll_x) + f64::from(mouse_x) - f64::from(body.x);
+        let sheet_y = usable_scroll(viewport.scroll_y) + f64::from(mouse_y) - f64::from(body.y);
+        let column = resize_boundary_at_offset(sheet, Axis::Column, sheet_x, tolerance);
+        let row = resize_boundary_at_offset(sheet, Axis::Row, sheet_y, tolerance);
+
+        return match (column, row) {
+            (Some(column), Some(row)) if row.distance < column.distance => {
+                Some(ResizeHandle::Row(row.resized_index))
+            }
+            (Some(column), _) => Some(ResizeHandle::Column(column.resized_index)),
+            (None, Some(row)) => Some(ResizeHandle::Row(row.resized_index)),
+            (None, None) => None,
+        };
+    }
+
+    None
+}
+
 /// Returns the largest useful scroll offsets for the default grid layout.
 #[must_use]
 pub fn max_scroll_offsets(sheet: &dyn SheetView, viewport: &Viewport) -> ScrollOffset {
@@ -599,6 +689,55 @@ fn cell_at_offset(sheet: &dyn SheetView, axis: Axis, offset: f64) -> Option<u32>
 
     let index = first_cell_intersecting_offset(sheet, axis, offset);
     (index < axis.count()).then_some(index)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeBoundaryHit {
+    resized_index: u32,
+    distance: f64,
+}
+
+fn resize_boundary_at_offset(
+    sheet: &dyn SheetView,
+    axis: Axis,
+    offset: f64,
+    tolerance: f32,
+) -> Option<ResizeBoundaryHit> {
+    if !offset.is_finite() || offset < 0.0 {
+        return None;
+    }
+
+    // Search only the resizable trailing boundaries 1..=count. This also
+    // keeps the final separator hittable from the blank side when an entire
+    // unusually small sheet fits inside the viewport.
+    let count = axis.count();
+    let mut low = 1;
+    let mut high = count + 1;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if middle <= count && axis.offset(sheet, middle) < offset {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+
+    let tolerance = f64::from(tolerance);
+    let mut nearest = (low <= count).then(|| (low, (axis.offset(sheet, low) - offset).abs()));
+    if low > 1 {
+        let boundary = (low - 1).min(count);
+        let distance = (offset - axis.offset(sheet, boundary)).abs();
+        if nearest.is_none_or(|(_, nearest_distance)| distance < nearest_distance) {
+            nearest = Some((boundary, distance));
+        }
+    }
+
+    nearest
+        .filter(|(_, distance)| *distance <= tolerance)
+        .map(|(boundary, distance)| ResizeBoundaryHit {
+            resized_index: boundary - 1,
+            distance,
+        })
 }
 
 fn finite_non_negative(value: f32) -> f32 {
@@ -1046,6 +1185,202 @@ mod tests {
                 &view,
             ),
             Some(CellPosition { row: 1, column: 1 })
+        );
+    }
+
+    #[test]
+    fn resize_hit_testing_finds_column_and_row_separators() {
+        let sheet = MockSheet::uniform();
+        let view = viewport(0.0, 0.0);
+
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 98.0,
+                COLUMN_HEADER_HEIGHT / 2.0,
+                &view,
+            ),
+            Some(ResizeHandle::Column(0))
+        );
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH / 2.0,
+                COLUMN_HEADER_HEIGHT + 22.0,
+                &view,
+            ),
+            Some(ResizeHandle::Row(0))
+        );
+    }
+
+    #[test]
+    fn resize_hit_testing_accounts_for_scroll_and_custom_dimensions() {
+        let mut sheet = MockSheet::uniform();
+        sheet.column_widths.insert(1, 150.0);
+        sheet.row_heights.insert(2, 35.0);
+        let view = viewport(110.0, 45.0);
+
+        // Column 1 ends at sheet offset 250, which is x=196 in this viewport.
+        assert_eq!(
+            hit_test_resize_handle(&sheet, 196.0, 10.0, &view),
+            Some(ResizeHandle::Column(1))
+        );
+        // Row 2 ends at sheet offset 75, which is y=54 in this viewport.
+        assert_eq!(
+            hit_test_resize_handle(&sheet, 20.0, 54.0, &view),
+            Some(ResizeHandle::Row(2))
+        );
+    }
+
+    #[test]
+    fn resize_hit_testing_works_on_cell_borders_and_rejects_interiors() {
+        let sheet = MockSheet::uniform();
+        let view = viewport(0.0, 0.0);
+
+        assert_eq!(hit_test_resize_handle(&sheet, 20.0, 10.0, &view), None);
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 98.0,
+                COLUMN_HEADER_HEIGHT + 10.0,
+                &view,
+            ),
+            Some(ResizeHandle::Column(0))
+        );
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 50.0,
+                COLUMN_HEADER_HEIGHT + 18.0,
+                &view,
+            ),
+            Some(ResizeHandle::Row(0))
+        );
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 50.0,
+                COLUMN_HEADER_HEIGHT + 10.0,
+                &view,
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 50.0,
+                COLUMN_HEADER_HEIGHT / 2.0,
+                &view,
+            ),
+            None
+        );
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH / 2.0,
+                COLUMN_HEADER_HEIGHT + 10.0,
+                &view,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cell_border_intersections_choose_the_nearest_axis() {
+        let sheet = MockSheet::uniform();
+        let view = viewport(0.0, 0.0);
+
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 99.0,
+                COLUMN_HEADER_HEIGHT + 18.0,
+                &view,
+            ),
+            Some(ResizeHandle::Column(0))
+        );
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 97.0,
+                COLUMN_HEADER_HEIGHT + 19.0,
+                &view,
+            ),
+            Some(ResizeHandle::Row(0))
+        );
+        // Exact ties consistently favor the vertical separator.
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 100.0,
+                COLUMN_HEADER_HEIGHT + 20.0,
+                &view,
+            ),
+            Some(ResizeHandle::Column(0))
+        );
+    }
+
+    #[test]
+    fn cell_border_resize_hit_testing_accounts_for_scrolling() {
+        let sheet = MockSheet::uniform();
+        let view = viewport(110.0, 45.0);
+
+        // Column 1 ends at sheet offset 200 and appears at body x + 90.
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 90.0,
+                COLUMN_HEADER_HEIGHT + 8.0,
+                &view,
+            ),
+            Some(ResizeHandle::Column(1))
+        );
+        // Row 2 ends at sheet offset 60 and appears at body y + 15.
+        assert_eq!(
+            hit_test_resize_handle(
+                &sheet,
+                ROW_HEADER_WIDTH + 40.0,
+                COLUMN_HEADER_HEIGHT + 15.0,
+                &view,
+            ),
+            Some(ResizeHandle::Row(2))
+        );
+    }
+
+    #[test]
+    fn resize_hit_testing_honors_custom_layout_and_tolerance() {
+        let sheet = MockSheet::uniform();
+        let layout = GridLayout::new(80.0, 30.0, 0);
+        let mut view = viewport(0.0, 0.0);
+        view.width = 380.0;
+        view.height = 90.0;
+
+        assert_eq!(
+            hit_test_resize_handle_with_layout(&sheet, 181.0, 15.0, &view, layout, 1.0,),
+            Some(ResizeHandle::Column(0))
+        );
+        assert_eq!(
+            hit_test_resize_handle_with_layout(&sheet, 182.0, 15.0, &view, layout, 1.0,),
+            None
+        );
+    }
+
+    #[test]
+    fn final_resize_separator_is_hittable_from_the_blank_side() {
+        let sheet = Sheet::with_default_dimensions(0.000_01, 0.01);
+        assert!(sheet.is_ok());
+        let sheet = sheet.unwrap_or_default();
+        let view = viewport(0.0, 0.0);
+        let final_column_x = ROW_HEADER_WIDTH + sheet.column_offset(MAX_COLUMNS) as f32 + 1.0;
+        let final_row_y = COLUMN_HEADER_HEIGHT + sheet.row_offset(MAX_ROWS) as f32 + 1.0;
+
+        assert_eq!(
+            hit_test_resize_handle(&sheet, final_column_x, 10.0, &view),
+            Some(ResizeHandle::Column(MAX_COLUMNS - 1))
+        );
+        assert_eq!(
+            hit_test_resize_handle(&sheet, 20.0, final_row_y, &view),
+            Some(ResizeHandle::Row(MAX_ROWS - 1))
         );
     }
 
