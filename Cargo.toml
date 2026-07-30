@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "crates/spreadsheet-core",
+    "crates/spreadsheet-renderer",
+    "crates/desktop-app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glyphon = "0.12.0"
+pollster = "1.0.1"
+spreadsheet-core = { path = "crates/spreadsheet-core" }
+spreadsheet-renderer = { path = "crates/spreadsheet-renderer" }
+thiserror = "2.0.19"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+wgpu = "30.0.0"
+winit = "0.30.13"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
