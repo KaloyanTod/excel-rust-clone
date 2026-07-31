@@ -109,12 +109,19 @@ impl SpreadsheetRenderer {
     /// configuration can be created.
     pub async fn new(window: Arc<Window>) -> Result<Self, RenderError> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(window.clone()),
-        ));
+        let instance_descriptor =
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone()));
+        #[cfg(target_os = "windows")]
+        let instance_descriptor = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..instance_descriptor
+        };
+        let instance = wgpu::Instance::new(instance_descriptor.with_env());
         let surface = instance.create_surface(window.clone())?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::from_env()
+                    .unwrap_or(wgpu::PowerPreference::HighPerformance),
                 compatible_surface: Some(&surface),
                 ..wgpu::RequestAdapterOptions::default()
             })
