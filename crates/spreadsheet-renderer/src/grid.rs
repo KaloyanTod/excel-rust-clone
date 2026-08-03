@@ -1,10 +1,10 @@
 use std::mem;
 
 use bytemuck::{Pod, Zeroable};
-use spreadsheet_core::{CellPosition, SheetView};
+use spreadsheet_core::SheetView;
 
 use crate::geometry::{
-    Rect, Viewport, VisibleRange, cell_to_screen_rect, column_header_rect, corner_header_rect,
+    Rect, Viewport, VisibleLayout, cell_to_screen_rect, column_header_rect, corner_header_rect,
     grid_body_rect, row_header_rect,
 };
 
@@ -104,7 +104,7 @@ impl GridRenderer {
         queue: &wgpu::Queue,
         sheet: &dyn SheetView,
         viewport: &Viewport,
-        visible: VisibleRange,
+        layout: &VisibleLayout,
         caret: Option<Rect>,
     ) {
         self.vertices.clear();
@@ -137,18 +137,18 @@ impl GridRenderer {
         self.push_rect(corner_header_rect(), CORNER_COLOR, viewport);
 
         let active = sheet.active_cell();
-        if let Some(rect) = row_header_rect(sheet, active.row, viewport)
+        if let Some(rect) = row_header_rect(layout, active.row, viewport)
             .and_then(|rect| rect.intersection(row_header_area))
         {
             self.push_rect(rect, ACTIVE_HEADER_COLOR, viewport);
         }
-        if let Some(rect) = column_header_rect(sheet, active.column, viewport)
+        if let Some(rect) = column_header_rect(layout, active.column, viewport)
             .and_then(|rect| rect.intersection(column_header_area))
         {
             self.push_rect(rect, ACTIVE_HEADER_COLOR, viewport);
         }
         if let Some(rect) =
-            cell_to_screen_rect(sheet, active, viewport).and_then(|rect| rect.intersection(body))
+            cell_to_screen_rect(layout, active).and_then(|rect| rect.intersection(body))
         {
             self.push_rect(rect, SELECTION_FILL_COLOR, viewport);
         }
@@ -159,22 +159,18 @@ impl GridRenderer {
             width: body.width,
             height: viewport.height,
         };
-        for column in visible.columns.as_range() {
-            if let Some(cell) =
-                cell_to_screen_rect(sheet, CellPosition { row: 0, column }, viewport)
-            {
-                self.push_rect_clipped(
-                    Rect {
-                        x: cell.right() - line_width * 0.5,
-                        y: 0.0,
-                        width: line_width,
-                        height: viewport.height,
-                    },
-                    column_area,
-                    GRID_COLOR,
-                    viewport,
-                );
-            }
+        for column in &layout.columns {
+            self.push_rect_clipped(
+                Rect {
+                    x: column.screen_end() - line_width * 0.5,
+                    y: 0.0,
+                    width: line_width,
+                    height: viewport.height,
+                },
+                column_area,
+                GRID_COLOR,
+                viewport,
+            );
         }
 
         let row_area = Rect {
@@ -183,22 +179,18 @@ impl GridRenderer {
             width: viewport.width,
             height: body.height,
         };
-        for row in visible.rows.as_range() {
-            if let Some(cell) =
-                cell_to_screen_rect(sheet, CellPosition { row, column: 0 }, viewport)
-            {
-                self.push_rect_clipped(
-                    Rect {
-                        x: 0.0,
-                        y: cell.bottom() - line_width * 0.5,
-                        width: viewport.width,
-                        height: line_width,
-                    },
-                    row_area,
-                    GRID_COLOR,
-                    viewport,
-                );
-            }
+        for row in &layout.rows {
+            self.push_rect_clipped(
+                Rect {
+                    x: 0.0,
+                    y: row.screen_end() - line_width * 0.5,
+                    width: viewport.width,
+                    height: line_width,
+                },
+                row_area,
+                GRID_COLOR,
+                viewport,
+            );
         }
 
         self.push_rect(
@@ -223,7 +215,7 @@ impl GridRenderer {
         );
 
         if let Some(rect) =
-            cell_to_screen_rect(sheet, active, viewport).and_then(|rect| rect.intersection(body))
+            cell_to_screen_rect(layout, active).and_then(|rect| rect.intersection(body))
         {
             self.push_border(
                 rect,
@@ -364,4 +356,25 @@ fn create_vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ACTIVE_HEADER_COLOR, BODY_COLOR, CARET_COLOR, CORNER_COLOR, GRID_COLOR,
+        HEADER_BORDER_COLOR, HEADER_COLOR, SELECTION_BORDER_COLOR, SELECTION_FILL_COLOR,
+    };
+
+    #[test]
+    fn spreadsheet_palette_is_an_explicit_regression_contract() {
+        assert_eq!(BODY_COLOR, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(HEADER_COLOR, [0.945, 0.953, 0.965, 1.0]);
+        assert_eq!(ACTIVE_HEADER_COLOR, [0.84, 0.91, 1.0, 1.0]);
+        assert_eq!(CORNER_COLOR, [0.89, 0.90, 0.92, 1.0]);
+        assert_eq!(GRID_COLOR, [0.79, 0.81, 0.84, 1.0]);
+        assert_eq!(HEADER_BORDER_COLOR, [0.62, 0.65, 0.69, 1.0]);
+        assert_eq!(SELECTION_FILL_COLOR, [0.90, 0.95, 1.0, 1.0]);
+        assert_eq!(SELECTION_BORDER_COLOR, [0.12, 0.42, 0.82, 1.0]);
+        assert_eq!(CARET_COLOR, [0.08, 0.12, 0.18, 1.0]);
+    }
 }

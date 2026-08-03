@@ -1,0 +1,27 @@
+[package]
+name = "spreadsheet-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lz4_flex.workspace = true
+postcard.workspace = true
+serde.workspace = true
+spreadsheet-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+redb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bench]]
+name = "chunk_codec"
+harness = false
+
+[lints]
+workspace = true

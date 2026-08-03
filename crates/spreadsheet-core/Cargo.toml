@@ -6,7 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+lru.workspace = true
 thiserror.workspace = true
+
+[[bench]]
+name = "arc_cow"
+harness = false
 
 [lints]
 workspace = true

@@ -1,0 +1,189 @@
+use std::{sync::mpsc, time::Duration};
+
+use spreadsheet_core::{
+    CacheConfig, Cell, CellAvailability, CellPosition, CellRegion, CellValue, SheetError,
+    SheetView, VirtualSheet,
+};
+use spreadsheet_storage::{
+    MemoryStorage, MemoryStorageOptions, StorageCommand, StorageEvent, StoragePort,
+    spawn_native_worker_for_path,
+};
+use tempfile::NamedTempFile;
+
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn virtual_sheet_flushes_and_reopens_without_overwriting_unloaded_data() {
+    let file = NamedTempFile::new().expect("temporary workbook path");
+    let path = file.path().to_path_buf();
+    let position = CellPosition::new(5_000_000, 70);
+
+    let (events_tx, events_rx) = mpsc::channel();
+    let (storage, worker) = spawn_native_worker_for_path(&path, move |event| {
+        events_tx.send(event).expect("test receiver remains live");
+    })
+    .expect("worker starts");
+    let opened = match events_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::Opened(opened)) => opened.result.expect("new workbook opens"),
+        other => panic!("unexpected open event: {other:?}"),
+    };
+    let mut sheet = VirtualSheet::opening(CacheConfig::default());
+    sheet
+        .install_opened(opened.metadata, opened.allocated_chunks)
+        .expect("new metadata installs");
+    sheet
+        .set_active_cell(position)
+        .expect("active cell changes");
+    sheet.set_row_height(position.row, 31.0).expect("row size");
+    sheet
+        .set_column_width(position.column, 155.0)
+        .expect("column size");
+    sheet
+        .commit_input(position, "durable value")
+        .expect("confirmed-empty chunk edits immediately");
+
+    submit_all_writeback(&storage, &events_rx, &mut sheet);
+    let flush_id = sheet.request_flush().expect("flush id");
+    storage
+        .submit(StorageCommand::Flush { flush_id })
+        .expect("flush submits");
+    assert!(matches!(
+        events_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::Flushed {
+            flush_id: completed,
+            result: Ok(())
+        }) if completed == flush_id
+    ));
+    storage
+        .submit(StorageCommand::Shutdown)
+        .expect("shutdown submits");
+    assert!(matches!(
+        events_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::WorkerStopped)
+    ));
+    worker.join().expect("worker joins");
+
+    let (reopen_tx, reopen_rx) = mpsc::channel();
+    let (storage, worker) = spawn_native_worker_for_path(&path, move |event| {
+        reopen_tx.send(event).expect("reopen receiver remains live");
+    })
+    .expect("reopen worker starts");
+    let opened = match reopen_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::Opened(opened)) => opened.result.expect("workbook reopens"),
+        other => panic!("unexpected reopen event: {other:?}"),
+    };
+    let mut reopened = VirtualSheet::opening(CacheConfig::default());
+    reopened
+        .install_opened(opened.metadata, opened.allocated_chunks)
+        .expect("persisted metadata validates");
+    assert_eq!(reopened.active_cell(), position);
+    assert_eq!(reopened.row_height(position.row), 31.0);
+    assert_eq!(reopened.column_width(position.column), 155.0);
+    assert!(matches!(
+        reopened.availability(position),
+        CellAvailability::Loading(_)
+    ));
+    assert!(matches!(
+        reopened.commit_input(position, "must not overwrite"),
+        Err(SheetError::ChunkNotReady(_))
+    ));
+
+    let region = CellRegion::single(position).expect("valid region");
+    let (_, plan) = reopened.plan_region(region, 1);
+    let plan = plan.expect("allocated chunk load is planned");
+    storage
+        .submit(StorageCommand::LoadChunks {
+            request_id: plan.request_id,
+            view_epoch: plan.view_epoch,
+            keys: plan.keys,
+        })
+        .expect("load submits");
+    match reopen_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::ChunksLoaded(result)) => reopened.complete_load(
+            result.request_id,
+            result.view_epoch,
+            result.result.expect("chunk loads"),
+        ),
+        other => panic!("unexpected load event: {other:?}"),
+    }
+    assert_eq!(
+        reopened.cell(position),
+        Some(&Cell::new(CellValue::Text("durable value".to_owned())))
+    );
+
+    storage
+        .submit(StorageCommand::Shutdown)
+        .expect("shutdown submits");
+    assert!(matches!(
+        reopen_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::WorkerStopped)
+    ));
+    worker.join().expect("worker joins");
+}
+
+#[test]
+fn flush_failure_cancels_close_and_restores_dirty_snapshots() {
+    let (events_tx, events_rx) = mpsc::channel();
+    let storage = MemoryStorage::spawn_with_options(
+        MemoryStorageOptions {
+            command_delay: Duration::from_millis(10),
+            fail_flush: true,
+        },
+        move |event| events_tx.send(event).expect("test receiver remains live"),
+    )
+    .expect("memory worker starts");
+    let mut sheet = VirtualSheet::new(CacheConfig::default());
+    sheet
+        .commit_input(CellPosition::new(5_000_000, 70), "retry me")
+        .expect("edit");
+    let flush_id = sheet.request_flush().expect("flush id");
+    sheet.begin_closing().expect("closing starts");
+    submit_all_writeback(&storage, &events_rx, &mut sheet);
+    assert!(!sheet.has_pending_writeback());
+
+    storage
+        .submit(StorageCommand::Flush { flush_id })
+        .expect("flush submits without blocking");
+    assert!(matches!(
+        events_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::Flushed {
+            flush_id: completed,
+            result: Err(_),
+        }) if completed == flush_id
+    ));
+    sheet.restore_after_flush_failure();
+    assert!(sheet.has_pending_writeback());
+    sheet
+        .commit_input(CellPosition::new(5_000_000, 70), "still editable")
+        .expect("failed close restores editability");
+
+    storage.shutdown().expect("memory worker stops");
+    assert!(matches!(
+        events_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::WorkerStopped)
+    ));
+}
+
+fn submit_all_writeback(
+    storage: &impl StoragePort,
+    events: &mpsc::Receiver<StorageEvent>,
+    sheet: &mut VirtualSheet,
+) {
+    while let Some(plan) = sheet.take_writeback_plan() {
+        let request_id = plan.request_id;
+        storage
+            .submit(StorageCommand::WriteChunks {
+                request_id,
+                chunks: plan.chunks,
+                metadata: plan.metadata,
+            })
+            .expect("write submits");
+        match events.recv_timeout(EVENT_TIMEOUT) {
+            Ok(StorageEvent::ChunksWritten(result)) => {
+                result.result.expect("write transaction succeeds");
+                sheet.acknowledge_write(result.request_id);
+            }
+            other => panic!("unexpected write event: {other:?}"),
+        }
+    }
+}

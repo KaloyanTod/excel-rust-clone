@@ -3,6 +3,9 @@
 //! [`SpreadsheetRenderer`] owns GPU resources but never owns the sheet. The
 //! pure [`geometry`] module is shared with the desktop input layer so rendered
 //! cells and mouse hit testing follow exactly the same rules.
+//! [`SpreadsheetRenderer::render`] consumes only a cache-ready [`SheetView`]
+//! and a prepared [`VisibleLayout`]; it never performs or waits for storage,
+//! database, compression, or codec work.
 
 #![forbid(unsafe_code)]
 
@@ -17,19 +20,29 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
+    time::Instant,
 };
 
 use spreadsheet_core::{CellPosition, CellValue, SheetView};
 use winit::window::Window;
 
 pub use error::RenderError;
-pub use geometry::{Viewport, column_label};
+pub use geometry::{
+    AxisCellLayout, ColumnLabelError, Viewport, ViewportOrigin, VisibleLayout, column_label,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderLayer {
+    Grid,
+    Text,
+    Caret,
+}
+
+const RENDER_LAYER_ORDER: [RenderLayer; 3] =
+    [RenderLayer::Grid, RenderLayer::Text, RenderLayer::Caret];
 
 use crate::{
-    geometry::{
-        Rect, VisibleRange, cell_to_screen_rect, column_header_rect, grid_body_rect,
-        row_header_rect, visible_range,
-    },
+    geometry::{Rect, grid_body_rect},
     grid::GridRenderer,
     text::{SpreadsheetText, TextItem},
 };
@@ -191,8 +204,9 @@ impl SpreadsheetRenderer {
 
     /// Draws the visible sheet and optional in-cell editor buffer.
     ///
-    /// `viewport` uses logical pixels; `editor`, when present, replaces the
-    /// stored value drawn in the active cell and optionally draws its caret.
+    /// `viewport` uses logical pixels. `layout` must have been prepared from
+    /// the same viewport and sheet before cache preparation. `editor`, when
+    /// present, replaces the active cell's stored value and draws its caret.
     ///
     /// # Errors
     ///
@@ -203,6 +217,7 @@ impl SpreadsheetRenderer {
         &mut self,
         sheet: &'a dyn SheetView,
         viewport: &Viewport,
+        layout: &VisibleLayout,
         editor: Option<EditorRenderState<'a>>,
     ) -> Result<(), RenderError> {
         if let Some(error) = self.take_device_error() {
@@ -230,8 +245,8 @@ impl SpreadsheetRenderer {
             }
         };
 
-        let visible = visible_range(sheet, viewport);
-        let text_items = collect_text_items(sheet, viewport, visible, editor);
+        let prepare_started = Instant::now();
+        let text_items = collect_text_items(sheet, viewport, layout, editor);
         let caret = self.text.prepare(
             &self.device,
             &self.queue,
@@ -241,7 +256,14 @@ impl SpreadsheetRenderer {
             &text_items,
         )?;
         self.grid
-            .prepare(&self.device, &self.queue, sheet, viewport, visible, caret);
+            .prepare(&self.device, &self.queue, sheet, viewport, layout, caret);
+        tracing::trace!(
+            render_prepare_time_ms = prepare_started.elapsed().as_secs_f64() * 1000.0,
+            layout_rows = layout.rows.len(),
+            layout_columns = layout.columns.len(),
+            text_items = text_items.len(),
+            "prepared spreadsheet GPU frame"
+        );
 
         let view = frame
             .texture
@@ -273,9 +295,13 @@ impl SpreadsheetRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.grid.render(&mut pass);
-            self.text.render(&mut pass)?;
-            self.grid.render_caret(&mut pass);
+            for layer in RENDER_LAYER_ORDER {
+                match layer {
+                    RenderLayer::Grid => self.grid.render(&mut pass),
+                    RenderLayer::Text => self.text.render(&mut pass)?,
+                    RenderLayer::Caret => self.grid.render_caret(&mut pass),
+                }
+            }
         }
 
         self.queue.submit(Some(encoder.finish()));
@@ -354,7 +380,7 @@ fn surface_configuration(
 fn collect_text_items<'a>(
     sheet: &'a dyn SheetView,
     viewport: &Viewport,
-    visible: VisibleRange,
+    layout: &VisibleLayout,
     editor: Option<EditorRenderState<'a>>,
 ) -> Vec<TextItem<'a>> {
     let body = grid_body_rect(viewport);
@@ -372,38 +398,46 @@ fn collect_text_items<'a>(
     };
     let mut items = Vec::new();
 
-    for column in visible.columns.as_range() {
-        if let Some(rect) = column_header_rect(sheet, column, viewport)
-            && let Some(clip) = rect.intersection(column_header_clip)
+    for column in &layout.columns {
+        let rect = Rect {
+            x: column.screen_start,
+            y: 0.0,
+            width: column.size,
+            height: body.y,
+        };
+        if let Some(clip) = rect.intersection(column_header_clip)
+            && let Ok(label) = column_label(column.index)
         {
-            items.push(TextItem::owned(
-                column_label(column),
-                rect,
-                clip,
-                HEADER_TEXT_COLOR,
-            ));
+            items.push(TextItem::owned(label, rect, clip, HEADER_TEXT_COLOR));
         }
     }
 
-    for row in visible.rows.as_range() {
-        if let Some(rect) = row_header_rect(sheet, row, viewport)
-            && let Some(clip) = rect.intersection(row_header_clip)
+    for row in &layout.rows {
+        let rect = Rect {
+            x: 0.0,
+            y: row.screen_start,
+            width: body.x,
+            height: row.size,
+        };
+        if let Some(clip) = rect.intersection(row_header_clip)
+            && let Some(label) = row.index.checked_add(1).map(|index| index.to_string())
         {
-            items.push(TextItem::owned(
-                (u64::from(row) + 1).to_string(),
-                rect,
-                clip,
-                HEADER_TEXT_COLOR,
-            ));
+            items.push(TextItem::owned(label, rect, clip, HEADER_TEXT_COLOR));
         }
     }
 
     let active = sheet.active_cell();
-    for row in visible.rows.as_range() {
-        for column in visible.columns.as_range() {
-            let position = CellPosition { row, column };
-            let Some(rect) = cell_to_screen_rect(sheet, position, viewport) else {
-                continue;
+    for row in &layout.rows {
+        for column in &layout.columns {
+            let position = CellPosition {
+                row: row.index,
+                column: column.index,
+            };
+            let rect = Rect {
+                x: column.screen_start,
+                y: row.screen_start,
+                width: column.size,
+                height: row.size,
             };
             let Some(clip) = rect.intersection(body) else {
                 continue;
@@ -442,5 +476,87 @@ fn cell_text(sheet: &dyn SheetView, position: CellPosition) -> Option<Cow<'_, st
     match &sheet.cell(position)?.value {
         CellValue::Text(text) => Some(Cow::Borrowed(text)),
         CellValue::Number(number) => Some(Cow::Owned(number.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell as Counter, collections::HashMap};
+
+    use spreadsheet_core::{Cell, CellPosition, CellValue, SheetView};
+
+    use super::{RENDER_LAYER_ORDER, RenderLayer, Viewport, ViewportOrigin, collect_text_items};
+    use crate::geometry::visible_layout;
+
+    struct CountingSheet {
+        cells: HashMap<CellPosition, Cell>,
+        row_size_queries: Counter<usize>,
+        column_size_queries: Counter<usize>,
+    }
+
+    impl SheetView for CountingSheet {
+        fn cell(&self, position: CellPosition) -> Option<&Cell> {
+            self.cells.get(&position)
+        }
+
+        fn active_cell(&self) -> CellPosition {
+            CellPosition::new(0, 0)
+        }
+
+        fn row_height(&self, _row: u64) -> f32 {
+            self.row_size_queries
+                .set(self.row_size_queries.get().saturating_add(1));
+            20.0
+        }
+
+        fn column_width(&self, _column: u64) -> f32 {
+            self.column_size_queries
+                .set(self.column_size_queries.get().saturating_add(1));
+            100.0
+        }
+    }
+
+    #[test]
+    fn text_collection_consumes_prepared_layout_without_dimension_recomputation() {
+        let visible_position = CellPosition::new(0, 0);
+        let hidden_position = CellPosition::new(50_000, 50_000);
+        let sheet = CountingSheet {
+            cells: HashMap::from([
+                (
+                    visible_position,
+                    Cell::new(CellValue::Text("visible".to_owned())),
+                ),
+                (
+                    hidden_position,
+                    Cell::new(CellValue::Text("hidden".to_owned())),
+                ),
+            ]),
+            row_size_queries: Counter::new(0),
+            column_size_queries: Counter::new(0),
+        };
+        let viewport = Viewport {
+            origin: ViewportOrigin::default(),
+            width: 320.0,
+            height: 160.0,
+            scale_factor: 1.0,
+        };
+        let layout = visible_layout(&sheet, &viewport);
+        sheet.row_size_queries.set(0);
+        sheet.column_size_queries.set(0);
+
+        let items = collect_text_items(&sheet, &viewport, &layout, None);
+
+        assert_eq!(sheet.row_size_queries.get(), 0);
+        assert_eq!(sheet.column_size_queries.get(), 0);
+        assert!(items.iter().any(|item| item.text == "visible"));
+        assert!(!items.iter().any(|item| item.text == "hidden"));
+    }
+
+    #[test]
+    fn visual_layer_order_keeps_text_between_grid_and_caret() {
+        assert_eq!(
+            RENDER_LAYER_ORDER,
+            [RenderLayer::Grid, RenderLayer::Text, RenderLayer::Caret]
+        );
     }
 }

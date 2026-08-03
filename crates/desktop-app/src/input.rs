@@ -6,7 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use spreadsheet_core::{Cell, CellPosition, Sheet};
+use spreadsheet_core::{Cell, CellPosition};
+#[cfg(test)]
+use spreadsheet_core::{Sheet, SheetView};
 use spreadsheet_renderer::geometry::ResizeHandle;
 use winit::{
     event::{ElementState, KeyEvent, MouseScrollDelta},
@@ -29,9 +31,9 @@ pub enum KeyAction {
     /// Move the active cell by the signed row and column deltas.
     Move {
         /// Signed row movement.
-        row_delta: i32,
+        row_delta: i64,
         /// Signed column movement.
-        column_delta: i32,
+        column_delta: i64,
     },
     /// Begin editing the selected cell without replacing its value.
     BeginEdit,
@@ -277,7 +279,8 @@ impl EditorState {
     }
 
     /// Begins editing the active cell, preserving its existing displayed value.
-    pub fn begin_from_sheet(&mut self, sheet: &Sheet) {
+    #[cfg(test)]
+    pub fn begin_from_sheet(&mut self, sheet: &(impl SheetView + ?Sized)) {
         self.begin_from_cell(sheet.cell(sheet.active_cell()));
     }
 
@@ -412,24 +415,38 @@ impl EditorState {
     /// an empty buffer. When `move_down` is true, the active cell moves down
     /// after committing and remains clamped to the finite sheet. Returns
     /// `false` without changing the sheet when no edit is active.
+    #[cfg(test)]
     pub fn commit(&mut self, sheet: &mut Sheet, move_down: bool) -> bool {
-        if !self.editing {
+        let Some(buffer) = self.take_commit() else {
             return false;
-        }
-        if self.transient_ime_replacement {
-            self.reset();
-            return false;
-        }
-
+        };
         let position = sheet.active_cell();
-        sheet.commit_input(position, &self.buffer);
-        self.reset();
+        sheet.commit_input(position, &buffer);
 
         if move_down {
             sheet.move_active_cell(1, 0);
         }
 
         true
+    }
+
+    /// Finishes the editor and returns the text ready for a model mutation.
+    ///
+    /// The desktop controller uses this storage-neutral boundary so it can
+    /// attempt a fallible [`spreadsheet_core::VirtualSheet`] mutation and
+    /// explicitly defer it when the destination chunk is still loading.
+    pub fn take_commit(&mut self) -> Option<String> {
+        if !self.editing {
+            return None;
+        }
+        if self.transient_ime_replacement {
+            self.reset();
+            return None;
+        }
+
+        let buffer = std::mem::take(&mut self.buffer);
+        self.reset();
+        Some(buffer)
     }
 
     fn reset(&mut self) {
@@ -596,7 +613,7 @@ const fn finite_or_zero(value: f32) -> f32 {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use spreadsheet_core::{Cell, CellPosition, CellValue, MAX_ROWS, Sheet};
+    use spreadsheet_core::{Cell, CellPosition, CellValue, Sheet};
     use spreadsheet_renderer::geometry::ResizeHandle;
     use winit::{
         dpi::PhysicalPosition,
@@ -749,14 +766,14 @@ mod tests {
     }
 
     #[test]
-    fn commit_movement_uses_sheet_boundary_clamping() {
+    fn commit_movement_saturates_at_coordinate_boundary() {
         let mut sheet = Sheet::new();
-        sheet.set_active_cell(CellPosition::new(MAX_ROWS - 1, 0));
+        sheet.set_active_cell(CellPosition::new(u64::MAX - 1, 0));
         let mut editor = EditorState::new();
         editor.begin_from_sheet(&sheet);
 
         assert!(editor.commit(&mut sheet, true));
-        assert_eq!(sheet.active_cell(), CellPosition::new(MAX_ROWS - 1, 0));
+        assert_eq!(sheet.active_cell(), CellPosition::new(u64::MAX - 1, 0));
     }
 
     #[test]
