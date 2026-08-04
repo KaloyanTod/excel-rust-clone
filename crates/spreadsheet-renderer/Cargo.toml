@@ -10,8 +10,13 @@ bytemuck.workspace = true
 glyphon.workspace = true
 spreadsheet-core.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[[bench]]
+name = "visible_layout"
+harness = false
 
 [lints]
 workspace = true

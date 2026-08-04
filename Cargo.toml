@@ -2,6 +2,7 @@
 members = [
     "crates/spreadsheet-core",
     "crates/spreadsheet-renderer",
+    "crates/spreadsheet-storage",
     "crates/desktop-app",
 ]
 resolver = "3"
@@ -15,9 +16,16 @@ rust-version = "1.97"
 [workspace.dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glyphon = "0.12.0"
+lru = "0.18.1"
+lz4_flex = "0.14.0"
 pollster = "1.0.1"
+postcard = { version = "1.1.3", features = ["alloc"] }
+redb = "4.1.0"
+serde = { version = "1.0.229", features = ["derive"] }
 spreadsheet-core = { path = "crates/spreadsheet-core" }
 spreadsheet-renderer = { path = "crates/spreadsheet-renderer" }
+spreadsheet-storage = { path = "crates/spreadsheet-storage" }
+tempfile = "3.23.0"
 thiserror = "2.0.19"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

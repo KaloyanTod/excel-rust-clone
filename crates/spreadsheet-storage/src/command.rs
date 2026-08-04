@@ -1,0 +1,100 @@
+//! Commands and completion events shared by native and future browser stores.
+
+use std::{collections::HashSet, path::PathBuf};
+
+use spreadsheet_core::{ChunkKey, ChunkWriteSnapshot};
+
+use crate::StorageError;
+
+pub use spreadsheet_core::{LoadedChunk, WorkbookMetadataSnapshot};
+
+/// Correlates a load or write completion with its submitted operation.
+pub type RequestId = u64;
+
+/// Correlates an asynchronous durability barrier with its completion.
+pub type FlushId = u64;
+
+/// A command accepted by a [`crate::StoragePort`].
+#[derive(Debug, Clone)]
+pub enum StorageCommand {
+    /// Opens or creates the workbook at `path` and reconstructs its directory.
+    Open { path: PathBuf },
+    /// Loads a deduplicated batch of allocated chunks.
+    LoadChunks {
+        request_id: RequestId,
+        view_epoch: u64,
+        keys: Vec<ChunkKey>,
+    },
+    /// Atomically writes/deletes chunk snapshots and optional matching metadata.
+    WriteChunks {
+        request_id: RequestId,
+        chunks: Vec<ChunkWriteSnapshot>,
+        metadata: Option<WorkbookMetadataSnapshot>,
+    },
+    /// Completes only after all earlier commands have finished durably.
+    Flush { flush_id: FlushId },
+    /// Stops the worker after all commands ahead of this one have completed.
+    Shutdown,
+}
+
+/// A completion emitted by a storage implementation.
+#[derive(Debug, Clone)]
+pub enum StorageEvent {
+    /// Completion of [`StorageCommand::Open`].
+    Opened(OpenResult),
+    /// Completion of [`StorageCommand::LoadChunks`].
+    ChunksLoaded(LoadResult),
+    /// Completion of [`StorageCommand::WriteChunks`].
+    ChunksWritten(WriteResult),
+    /// Completion of [`StorageCommand::Flush`].
+    Flushed {
+        flush_id: FlushId,
+        result: Result<(), StorageError>,
+    },
+    /// Final event emitted before a worker thread exits.
+    WorkerStopped,
+}
+
+/// Workbook state reconstructed without decoding every allocated chunk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenedWorkbook {
+    /// Metadata is absent for a newly created workbook.
+    pub metadata: Option<WorkbookMetadataSnapshot>,
+    /// Keys scanned from the sparse chunks table.
+    pub allocated_chunks: HashSet<ChunkKey>,
+}
+
+/// Result of an open command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenResult {
+    /// Reconstructed workbook state or an owned error.
+    pub result: Result<OpenedWorkbook, StorageError>,
+}
+
+/// Result of a batched load, retaining view epoch for stale-completion policy.
+#[derive(Debug, Clone)]
+pub struct LoadResult {
+    pub request_id: RequestId,
+    pub view_epoch: u64,
+    pub result: Result<Vec<LoadedChunk>, StorageError>,
+}
+
+/// Generation attempted by one atomic write command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkWriteAcknowledgement {
+    pub key: ChunkKey,
+    pub generation: u64,
+    /// Whether the submitted snapshot was empty and therefore deleted.
+    pub deleted: bool,
+}
+
+/// Result of a batched atomic write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteResult {
+    pub request_id: RequestId,
+    /// Attempted generations; they are acknowledgements only when `result` is `Ok`.
+    pub chunks: Vec<ChunkWriteAcknowledgement>,
+    /// Attempted metadata generation, acknowledged only when `result` is `Ok`.
+    pub metadata_generation: Option<u64>,
+    pub result: Result<(), StorageError>,
+}

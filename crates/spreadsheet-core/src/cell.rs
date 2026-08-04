@@ -1,19 +1,33 @@
 use std::fmt;
 
+/// A zero-based logical spreadsheet row.
+pub type RowIndex = u64;
+
+/// A zero-based logical spreadsheet column.
+pub type ColumnIndex = u64;
+
 /// A zero-based location in a spreadsheet.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CellPosition {
     /// The zero-based row index.
-    pub row: u32,
+    pub row: RowIndex,
     /// The zero-based column index.
-    pub column: u32,
+    pub column: ColumnIndex,
 }
 
 impl CellPosition {
     /// Creates a cell position from zero-based row and column indices.
     #[must_use]
-    pub const fn new(row: u32, column: u32) -> Self {
+    pub const fn new(row: RowIndex, column: ColumnIndex) -> Self {
         Self { row, column }
+    }
+
+    /// Returns whether both coordinates are valid logical cell indices.
+    ///
+    /// `u64::MAX` is reserved as an exclusive region boundary.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.row < u64::MAX && self.column < u64::MAX
     }
 }
 
@@ -72,7 +86,15 @@ impl From<CellValue> for Cell {
 
 #[cfg(test)]
 mod tests {
-    use super::CellValue;
+    use super::{CellPosition, CellValue};
+
+    #[test]
+    fn coordinates_reach_the_representation_boundary_without_wrapping() {
+        let last = CellPosition::new(u64::MAX - 1, u64::MAX - 1);
+        assert!(last.is_valid());
+        assert!(!CellPosition::new(u64::MAX, 0).is_valid());
+        assert!(!CellPosition::new(0, u64::MAX).is_valid());
+    }
 
     #[test]
     fn complete_numbers_are_parsed() {

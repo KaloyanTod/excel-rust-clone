@@ -1,10 +1,14 @@
 //! Pure spreadsheet viewport geometry.
 //!
-//! All coordinates in this module are logical device-independent pixels.  The
-//! desktop application should convert physical pointer coordinates to logical
-//! coordinates before calling the hit-testing functions.
+//! The viewport is anchored to a logical cell rather than an absolute pixel
+//! offset. Geometry is prepared once per frame as a [`VisibleLayout`], then
+//! shared by rendering, hit testing, selection, resizing, and IME placement.
+//! Logical coordinate arithmetic is checked or saturating and never wraps.
 
-use spreadsheet_core::{CellPosition, MAX_COLUMNS, MAX_ROWS, SheetView};
+use core::fmt;
+
+pub use spreadsheet_core::CellRegion;
+use spreadsheet_core::{CellPosition, SheetView};
 
 /// Width of the row-number header in logical pixels.
 pub const ROW_HEADER_WIDTH: f32 = 56.0;
@@ -12,11 +16,16 @@ pub const ROW_HEADER_WIDTH: f32 = 56.0;
 /// Height of the column-label header in logical pixels.
 pub const COLUMN_HEADER_HEIGHT: f32 = 24.0;
 
-/// Number of cells included beyond each edge of an otherwise visible range.
+/// Number of cells included beyond each edge of the visible body.
 pub const OVERSCAN_CELLS: u32 = 1;
 
-/// Distance on either side of a header separator that starts a resize drag.
+/// Distance on either side of a separator that starts a resize drag.
 pub const RESIZE_HIT_TOLERANCE: f32 = 4.0;
+
+const LAST_CELL_INDEX: u64 = u64::MAX - 1;
+const AXIS_WALK_LIMIT: usize = 4_096;
+const LAYOUT_CELL_LIMIT: usize = 65_536;
+const MAX_LEADING_OVERSCAN: u32 = 4_096;
 
 /// The default layout used by the convenience geometry functions.
 pub const DEFAULT_GRID_LAYOUT: GridLayout = GridLayout {
@@ -26,13 +35,24 @@ pub const DEFAULT_GRID_LAYOUT: GridLayout = GridLayout {
     overscan_columns: OVERSCAN_CELLS,
 };
 
+/// A viewport origin anchored inside one logical cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ViewportOrigin {
+    /// Row containing the top edge of the grid body.
+    pub row: u64,
+    /// Column containing the left edge of the grid body.
+    pub column: u64,
+    /// Logical pixels hidden at the left of `column`.
+    pub x_inside_column: f64,
+    /// Logical pixels hidden above `row`.
+    pub y_inside_row: f64,
+}
+
 /// The scrollable viewport, expressed in logical device-independent pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
-    /// Horizontal distance from the left edge of the sheet content.
-    pub scroll_x: f64,
-    /// Vertical distance from the top edge of the sheet content.
-    pub scroll_y: f64,
+    /// Cell-anchored scroll origin.
+    pub origin: ViewportOrigin,
     /// Total window width, including row headers.
     pub width: f32,
     /// Total window height, including column headers.
@@ -41,21 +61,32 @@ pub struct Viewport {
     pub scale_factor: f64,
 }
 
-/// Sizes and overscan used when laying out the grid.
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            origin: ViewportOrigin::default(),
+            width: 0.0,
+            height: 0.0,
+            scale_factor: 1.0,
+        }
+    }
+}
+
+/// Header sizes and overscan used when preparing a visible layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridLayout {
     /// Width reserved for row headers.
     pub row_header_width: f32,
     /// Height reserved for column headers.
     pub column_header_height: f32,
-    /// Number of rows generated above and below the visible rows.
+    /// Number of rows generated before and after the visible rows.
     pub overscan_rows: u32,
-    /// Number of columns generated to the left and right of visible columns.
+    /// Number of columns generated before and after the visible columns.
     pub overscan_columns: u32,
 }
 
 impl GridLayout {
-    /// Creates a layout with the supplied header sizes and symmetric overscan.
+    /// Creates a layout with supplied header sizes and symmetric overscan.
     #[must_use]
     pub const fn new(
         row_header_width: f32,
@@ -141,66 +172,92 @@ impl Rect {
     }
 }
 
-/// A half-open range of zero-based row or column indices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AxisRange {
-    /// First included index.
-    pub start: u32,
-    /// First index after the range.
-    pub end: u32,
+/// Prepared screen geometry for one visible or overscanned axis cell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisCellLayout {
+    /// Logical row or column index.
+    pub index: u64,
+    /// Leading edge in logical viewport coordinates.
+    pub screen_start: f32,
+    /// Cell extent in logical pixels.
+    pub size: f32,
 }
 
-impl AxisRange {
-    /// An empty range at the beginning of an axis.
-    pub const EMPTY: Self = Self { start: 0, end: 0 };
-
-    /// Returns the number of indices in the range.
+impl AxisCellLayout {
+    /// Returns the trailing screen edge of this axis cell.
     #[must_use]
-    pub const fn len(self) -> u32 {
-        self.end.saturating_sub(self.start)
+    pub fn screen_end(self) -> f32 {
+        self.screen_start + self.size
     }
 
-    /// Returns whether the range contains no indices.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.start >= self.end
-    }
-
-    /// Returns an iterator-compatible standard range.
-    #[must_use]
-    pub const fn as_range(&self) -> core::ops::Range<u32> {
-        self.start..self.end
+    fn contains(self, coordinate: f32) -> bool {
+        coordinate >= self.screen_start && coordinate < self.screen_end()
     }
 }
 
-/// The rows and columns needed to render a viewport.
-///
-/// Both axis ranges are half-open and already include the configured overscan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VisibleRange {
-    /// Visible and overscanned rows.
-    pub rows: AxisRange,
-    /// Visible and overscanned columns.
-    pub columns: AxisRange,
+/// Screen geometry prepared for the visible rows and columns of one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleLayout {
+    /// Visible and one-cell-overscanned rows.
+    pub rows: Vec<AxisCellLayout>,
+    /// Visible and one-cell-overscanned columns.
+    pub columns: Vec<AxisCellLayout>,
+    /// Half-open logical region covered by `rows` and `columns`.
+    pub region: CellRegion,
 }
 
-/// A logical two-dimensional scroll offset.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ScrollOffset {
-    /// Horizontal scroll offset.
-    pub x: f64,
-    /// Vertical scroll offset.
-    pub y: f64,
+impl VisibleLayout {
+    /// Returns the prepared row entry for `row`.
+    #[must_use]
+    pub fn row(&self, row: u64) -> Option<&AxisCellLayout> {
+        self.rows.iter().find(|entry| entry.index == row)
+    }
+
+    /// Returns the prepared column entry for `column`.
+    #[must_use]
+    pub fn column(&self, column: u64) -> Option<&AxisCellLayout> {
+        self.columns.iter().find(|entry| entry.index == column)
+    }
+
+    /// Returns a cell rectangle only when both axes are in this layout.
+    #[must_use]
+    pub fn cell_rect(&self, position: CellPosition) -> Option<Rect> {
+        let row = self.row(position.row)?;
+        let column = self.column(position.column)?;
+        Some(Rect {
+            x: column.screen_start,
+            y: row.screen_start,
+            width: column.size,
+            height: row.size,
+        })
+    }
 }
 
-/// A row or column whose trailing header separator can be dragged.
+/// A row or column whose trailing separator can be dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
     /// Resize the height of the zero-based row.
-    Row(u32),
+    Row(u64),
     /// Resize the width of the zero-based column.
-    Column(u32),
+    Column(u64),
 }
+
+/// Error returned when a coordinate cannot be represented as a column label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnLabelError {
+    /// The exclusive coordinate boundary was supplied.
+    CoordinateOverflow,
+}
+
+impl fmt::Display for ColumnLabelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CoordinateOverflow => formatter.write_str("column coordinate overflow"),
+        }
+    }
+}
+
+impl std::error::Error for ColumnLabelError {}
 
 #[derive(Clone, Copy)]
 enum Axis {
@@ -209,33 +266,26 @@ enum Axis {
 }
 
 impl Axis {
-    const fn count(self) -> u32 {
-        match self {
-            Self::Row => MAX_ROWS,
-            Self::Column => MAX_COLUMNS,
-        }
-    }
-
-    fn offset(self, sheet: &dyn SheetView, boundary: u32) -> f64 {
-        match self {
-            Self::Row => sheet.row_offset(boundary),
-            Self::Column => sheet.column_offset(boundary),
-        }
+    fn size(self, sheet: &dyn SheetView, index: u64) -> Option<f32> {
+        let size = match self {
+            Self::Row => sheet.row_height(index),
+            Self::Column => sheet.column_width(index),
+        };
+        (size.is_finite() && size > 0.0).then_some(size)
     }
 }
 
 /// Returns the rectangle in which cells can be drawn.
 #[must_use]
 pub fn grid_body_rect(viewport: &Viewport) -> Rect {
-    grid_body_rect_with_layout(viewport, DEFAULT_GRID_LAYOUT)
+    grid_body_rect_with_grid_layout(viewport, DEFAULT_GRID_LAYOUT)
 }
 
 /// Returns the cell drawing rectangle for a particular grid layout.
 #[must_use]
-pub fn grid_body_rect_with_layout(viewport: &Viewport, layout: GridLayout) -> Rect {
+pub fn grid_body_rect_with_grid_layout(viewport: &Viewport, layout: GridLayout) -> Rect {
     let row_header_width = layout.usable_row_header_width();
     let column_header_height = layout.usable_column_header_height();
-
     Rect {
         x: row_header_width,
         y: column_header_height,
@@ -247,12 +297,12 @@ pub fn grid_body_rect_with_layout(viewport: &Viewport, layout: GridLayout) -> Re
 /// Returns the rectangle occupied by the top-left header corner.
 #[must_use]
 pub fn corner_header_rect() -> Rect {
-    corner_header_rect_with_layout(DEFAULT_GRID_LAYOUT)
+    corner_header_rect_with_grid_layout(DEFAULT_GRID_LAYOUT)
 }
 
 /// Returns the top-left header corner for a particular grid layout.
 #[must_use]
-pub fn corner_header_rect_with_layout(layout: GridLayout) -> Rect {
+pub fn corner_header_rect_with_grid_layout(layout: GridLayout) -> Rect {
     Rect {
         x: 0.0,
         y: 0.0,
@@ -261,214 +311,179 @@ pub fn corner_header_rect_with_layout(layout: GridLayout) -> Rect {
     }
 }
 
-/// Calculates the visible row and column ranges using the default grid layout.
-///
-/// The lookup is logarithmic in the row and column limits.  It relies on the
-/// sheet view's cumulative offsets, so sparse custom dimensions are handled
-/// without scanning from the beginning of the sheet.
+/// Prepares the visible axes using the default header sizes and one-cell overscan.
 #[must_use]
-pub fn visible_range(sheet: &dyn SheetView, viewport: &Viewport) -> VisibleRange {
-    visible_range_with_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
+pub fn visible_layout(sheet: &dyn SheetView, viewport: &Viewport) -> VisibleLayout {
+    visible_layout_with_grid_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
 }
 
-/// Calculates the visible row and column ranges for a particular grid layout.
+/// Prepares visible axes for a particular header and overscan configuration.
 #[must_use]
-pub fn visible_range_with_layout(
+pub fn visible_layout_with_grid_layout(
     sheet: &dyn SheetView,
     viewport: &Viewport,
-    layout: GridLayout,
-) -> VisibleRange {
-    VisibleRange {
-        rows: visible_row_range_with_layout(sheet, viewport, layout),
-        columns: visible_column_range_with_layout(sheet, viewport, layout),
-    }
-}
-
-/// Calculates the visible row range using the default grid layout.
-#[must_use]
-pub fn visible_row_range(sheet: &dyn SheetView, viewport: &Viewport) -> AxisRange {
-    visible_row_range_with_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Calculates the visible row range for a particular grid layout.
-#[must_use]
-pub fn visible_row_range_with_layout(
-    sheet: &dyn SheetView,
-    viewport: &Viewport,
-    layout: GridLayout,
-) -> AxisRange {
-    let body = grid_body_rect_with_layout(viewport, layout);
-    visible_axis_range(
-        sheet,
-        Axis::Row,
-        usable_scroll(viewport.scroll_y),
-        body.height,
-        layout.overscan_rows,
-    )
-}
-
-/// Calculates the visible column range using the default grid layout.
-#[must_use]
-pub fn visible_column_range(sheet: &dyn SheetView, viewport: &Viewport) -> AxisRange {
-    visible_column_range_with_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Calculates the visible column range for a particular grid layout.
-#[must_use]
-pub fn visible_column_range_with_layout(
-    sheet: &dyn SheetView,
-    viewport: &Viewport,
-    layout: GridLayout,
-) -> AxisRange {
-    let body = grid_body_rect_with_layout(viewport, layout);
-    visible_axis_range(
+    grid_layout: GridLayout,
+) -> VisibleLayout {
+    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
+    let (column, x_inside_column) = normalized_axis_copy(
         sheet,
         Axis::Column,
-        usable_scroll(viewport.scroll_x),
+        viewport.origin.column,
+        viewport.origin.x_inside_column,
+    );
+    let (row, y_inside_row) = normalized_axis_copy(
+        sheet,
+        Axis::Row,
+        viewport.origin.row,
+        viewport.origin.y_inside_row,
+    );
+
+    let columns = visible_axis_layout(
+        sheet,
+        Axis::Column,
+        column,
+        x_inside_column,
+        body.x,
         body.width,
-        layout.overscan_columns,
-    )
+        grid_layout.overscan_columns,
+    );
+    let rows = visible_axis_layout(
+        sheet,
+        Axis::Row,
+        row,
+        y_inside_row,
+        body.y,
+        body.height,
+        grid_layout.overscan_rows,
+    );
+
+    let (start_row, end_row) = region_axis(&rows, row);
+    let (start_column, end_column) = region_axis(&columns, column);
+    VisibleLayout {
+        rows,
+        columns,
+        region: CellRegion {
+            start_row,
+            end_row,
+            start_column,
+            end_column,
+        },
+    }
 }
 
-/// Converts a cell position to its rectangle using the default grid layout.
-///
-/// The rectangle may lie partially or completely outside the viewport.  `None`
-/// is returned only when the cell position is outside the finite sheet limits.
+/// Returns a prepared cell rectangle without recalculating sheet geometry.
 #[must_use]
-pub fn cell_to_screen_rect(
-    sheet: &dyn SheetView,
+pub fn cell_to_screen_rect(layout: &VisibleLayout, position: CellPosition) -> Option<Rect> {
+    layout.cell_rect(position)
+}
+
+/// Returns the visible portion of a prepared cell, suitable for IME placement.
+#[must_use]
+pub fn visible_cell_rect(
+    layout: &VisibleLayout,
     position: CellPosition,
     viewport: &Viewport,
 ) -> Option<Rect> {
-    cell_to_screen_rect_with_layout(sheet, position, viewport, DEFAULT_GRID_LAYOUT)
+    layout
+        .cell_rect(position)?
+        .intersection(grid_body_rect(viewport))
 }
 
-/// Converts a cell position to its rectangle for a particular grid layout.
+/// Returns the rectangle for a prepared row header.
 #[must_use]
-pub fn cell_to_screen_rect_with_layout(
-    sheet: &dyn SheetView,
-    position: CellPosition,
-    viewport: &Viewport,
-    layout: GridLayout,
+pub fn row_header_rect(layout: &VisibleLayout, row: u64, viewport: &Viewport) -> Option<Rect> {
+    row_header_rect_with_grid_layout(layout, row, viewport, DEFAULT_GRID_LAYOUT)
+}
+
+/// Returns a prepared row header rectangle for a particular grid layout.
+#[must_use]
+pub fn row_header_rect_with_grid_layout(
+    layout: &VisibleLayout,
+    row: u64,
+    _viewport: &Viewport,
+    grid_layout: GridLayout,
 ) -> Option<Rect> {
-    if position.row >= MAX_ROWS || position.column >= MAX_COLUMNS {
-        return None;
-    }
-
-    Some(Rect {
-        x: layout.usable_row_header_width()
-            + (sheet.column_offset(position.column) - usable_scroll(viewport.scroll_x)) as f32,
-        y: layout.usable_column_header_height()
-            + (sheet.row_offset(position.row) - usable_scroll(viewport.scroll_y)) as f32,
-        width: finite_non_negative(sheet.column_width(position.column)),
-        height: finite_non_negative(sheet.row_height(position.row)),
-    })
-}
-
-/// Returns the rectangle for a row header using the default grid layout.
-#[must_use]
-pub fn row_header_rect(sheet: &dyn SheetView, row: u32, viewport: &Viewport) -> Option<Rect> {
-    row_header_rect_with_layout(sheet, row, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns the rectangle for a row header using a particular grid layout.
-#[must_use]
-pub fn row_header_rect_with_layout(
-    sheet: &dyn SheetView,
-    row: u32,
-    viewport: &Viewport,
-    layout: GridLayout,
-) -> Option<Rect> {
-    if row >= MAX_ROWS {
-        return None;
-    }
-
+    let row = layout.row(row)?;
     Some(Rect {
         x: 0.0,
-        y: layout.usable_column_header_height()
-            + (sheet.row_offset(row) - usable_scroll(viewport.scroll_y)) as f32,
-        width: layout.usable_row_header_width(),
-        height: finite_non_negative(sheet.row_height(row)),
+        y: row.screen_start,
+        width: grid_layout.usable_row_header_width(),
+        height: row.size,
     })
 }
 
-/// Returns the rectangle for a column header using the default grid layout.
+/// Returns the rectangle for a prepared column header.
 #[must_use]
-pub fn column_header_rect(sheet: &dyn SheetView, column: u32, viewport: &Viewport) -> Option<Rect> {
-    column_header_rect_with_layout(sheet, column, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns the rectangle for a column header using a particular grid layout.
-#[must_use]
-pub fn column_header_rect_with_layout(
-    sheet: &dyn SheetView,
-    column: u32,
+pub fn column_header_rect(
+    layout: &VisibleLayout,
+    column: u64,
     viewport: &Viewport,
-    layout: GridLayout,
 ) -> Option<Rect> {
-    if column >= MAX_COLUMNS {
-        return None;
-    }
+    column_header_rect_with_grid_layout(layout, column, viewport, DEFAULT_GRID_LAYOUT)
+}
 
+/// Returns a prepared column header rectangle for a particular grid layout.
+#[must_use]
+pub fn column_header_rect_with_grid_layout(
+    layout: &VisibleLayout,
+    column: u64,
+    _viewport: &Viewport,
+    grid_layout: GridLayout,
+) -> Option<Rect> {
+    let column = layout.column(column)?;
     Some(Rect {
-        x: layout.usable_row_header_width()
-            + (sheet.column_offset(column) - usable_scroll(viewport.scroll_x)) as f32,
+        x: column.screen_start,
         y: 0.0,
-        width: finite_non_negative(sheet.column_width(column)),
-        height: layout.usable_column_header_height(),
+        width: column.size,
+        height: grid_layout.usable_column_header_height(),
     })
 }
 
-/// Converts a logical mouse position to a cell using the default grid layout.
-///
-/// Points in either header or outside the viewport return `None`.
+/// Converts a logical mouse position to a cell from a prepared layout.
 #[must_use]
 pub fn hit_test_cell(
-    sheet: &dyn SheetView,
+    layout: &VisibleLayout,
     mouse_x: f32,
     mouse_y: f32,
     viewport: &Viewport,
 ) -> Option<CellPosition> {
-    hit_test_cell_with_layout(sheet, mouse_x, mouse_y, viewport, DEFAULT_GRID_LAYOUT)
+    hit_test_cell_with_grid_layout(layout, mouse_x, mouse_y, viewport, DEFAULT_GRID_LAYOUT)
 }
 
 /// Converts a logical mouse position to a cell for a particular grid layout.
 #[must_use]
-pub fn hit_test_cell_with_layout(
-    sheet: &dyn SheetView,
+pub fn hit_test_cell_with_grid_layout(
+    layout: &VisibleLayout,
     mouse_x: f32,
     mouse_y: f32,
     viewport: &Viewport,
-    layout: GridLayout,
+    grid_layout: GridLayout,
 ) -> Option<CellPosition> {
-    let body = grid_body_rect_with_layout(viewport, layout);
+    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
     if !body.contains(mouse_x, mouse_y) {
         return None;
     }
 
-    let sheet_x = usable_scroll(viewport.scroll_x) + f64::from(mouse_x) - f64::from(body.x);
-    let sheet_y = usable_scroll(viewport.scroll_y) + f64::from(mouse_y) - f64::from(body.y);
-
     Some(CellPosition {
-        row: cell_at_offset(sheet, Axis::Row, sheet_y)?,
-        column: cell_at_offset(sheet, Axis::Column, sheet_x)?,
+        row: layout.rows.iter().find(|row| row.contains(mouse_y))?.index,
+        column: layout
+            .columns
+            .iter()
+            .find(|column| column.contains(mouse_x))?
+            .index,
     })
 }
 
-/// Finds a resize handle near a visible row or column separator.
-///
-/// Separators are interactive in both the headers and the main cell grid. The
-/// returned index identifies the row above a horizontal separator or the
-/// column to the left of a vertical separator.
+/// Finds a resize handle near a separator in a prepared layout.
 #[must_use]
 pub fn hit_test_resize_handle(
-    sheet: &dyn SheetView,
+    layout: &VisibleLayout,
     mouse_x: f32,
     mouse_y: f32,
     viewport: &Viewport,
 ) -> Option<ResizeHandle> {
-    hit_test_resize_handle_with_layout(
-        sheet,
+    hit_test_resize_handle_with_grid_layout(
+        layout,
         mouse_x,
         mouse_y,
         viewport,
@@ -477,19 +492,18 @@ pub fn hit_test_resize_handle(
     )
 }
 
-/// Finds a resize handle using a particular grid layout and hit tolerance.
+/// Finds a resize handle for a particular grid layout and hit tolerance.
 #[must_use]
-pub fn hit_test_resize_handle_with_layout(
-    sheet: &dyn SheetView,
+pub fn hit_test_resize_handle_with_grid_layout(
+    layout: &VisibleLayout,
     mouse_x: f32,
     mouse_y: f32,
     viewport: &Viewport,
-    layout: GridLayout,
+    grid_layout: GridLayout,
     tolerance: f32,
 ) -> Option<ResizeHandle> {
-    let body = grid_body_rect_with_layout(viewport, layout);
+    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
     let tolerance = finite_non_negative(tolerance);
-
     let column_header = Rect {
         x: body.x,
         y: 0.0,
@@ -497,8 +511,7 @@ pub fn hit_test_resize_handle_with_layout(
         height: body.y,
     };
     if column_header.contains(mouse_x, mouse_y) {
-        let sheet_x = usable_scroll(viewport.scroll_x) + f64::from(mouse_x) - f64::from(body.x);
-        return resize_boundary_at_offset(sheet, Axis::Column, sheet_x, tolerance)
+        return resize_boundary(&layout.columns, mouse_x, tolerance)
             .map(|hit| ResizeHandle::Column(hit.resized_index));
     }
 
@@ -509,17 +522,13 @@ pub fn hit_test_resize_handle_with_layout(
         height: body.height,
     };
     if row_header.contains(mouse_x, mouse_y) {
-        let sheet_y = usable_scroll(viewport.scroll_y) + f64::from(mouse_y) - f64::from(body.y);
-        return resize_boundary_at_offset(sheet, Axis::Row, sheet_y, tolerance)
+        return resize_boundary(&layout.rows, mouse_y, tolerance)
             .map(|hit| ResizeHandle::Row(hit.resized_index));
     }
 
     if body.contains(mouse_x, mouse_y) {
-        let sheet_x = usable_scroll(viewport.scroll_x) + f64::from(mouse_x) - f64::from(body.x);
-        let sheet_y = usable_scroll(viewport.scroll_y) + f64::from(mouse_y) - f64::from(body.y);
-        let column = resize_boundary_at_offset(sheet, Axis::Column, sheet_x, tolerance);
-        let row = resize_boundary_at_offset(sheet, Axis::Row, sheet_y, tolerance);
-
+        let column = resize_boundary(&layout.columns, mouse_x, tolerance);
+        let row = resize_boundary(&layout.rows, mouse_y, tolerance);
         return match (column, row) {
             (Some(column), Some(row)) if row.distance < column.distance => {
                 Some(ResizeHandle::Row(row.resized_index))
@@ -533,211 +542,382 @@ pub fn hit_test_resize_handle_with_layout(
     None
 }
 
-/// Returns the largest useful scroll offsets for the default grid layout.
-#[must_use]
-pub fn max_scroll_offsets(sheet: &dyn SheetView, viewport: &Viewport) -> ScrollOffset {
-    max_scroll_offsets_with_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns the largest useful scroll offsets for a particular grid layout.
-#[must_use]
-pub fn max_scroll_offsets_with_layout(
-    sheet: &dyn SheetView,
-    viewport: &Viewport,
-    layout: GridLayout,
-) -> ScrollOffset {
-    let body = grid_body_rect_with_layout(viewport, layout);
-    let sheet_width = finite_non_negative_f64(sheet.column_offset(MAX_COLUMNS));
-    let sheet_height = finite_non_negative_f64(sheet.row_offset(MAX_ROWS));
-
-    ScrollOffset {
-        x: (sheet_width - f64::from(body.width)).max(0.0),
-        y: (sheet_height - f64::from(body.height)).max(0.0),
-    }
-}
-
-/// Returns the viewport's scroll values clamped to the default grid layout.
-#[must_use]
-pub fn clamped_scroll_offsets(sheet: &dyn SheetView, viewport: &Viewport) -> ScrollOffset {
-    clamped_scroll_offsets_with_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns the viewport's scroll values clamped for a particular grid layout.
-#[must_use]
-pub fn clamped_scroll_offsets_with_layout(
-    sheet: &dyn SheetView,
-    viewport: &Viewport,
-    layout: GridLayout,
-) -> ScrollOffset {
-    let maximum = max_scroll_offsets_with_layout(sheet, viewport, layout);
-    ScrollOffset {
-        x: clamp_scroll_component(viewport.scroll_x, maximum.x),
-        y: clamp_scroll_component(viewport.scroll_y, maximum.y),
-    }
-}
-
-/// Clamps the viewport's scroll values and returns the resulting offsets.
-pub fn clamp_viewport_scroll(sheet: &dyn SheetView, viewport: &mut Viewport) -> ScrollOffset {
-    clamp_viewport_scroll_with_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Clamps the viewport's scroll values for a particular grid layout.
-pub fn clamp_viewport_scroll_with_layout(
+/// Pans the viewport by logical pixels; positive values move forward.
+///
+/// Normal wheel deltas walk exact custom dimensions. An iteration guard and
+/// bounded fast path prevent unusual deltas from monopolizing the UI thread.
+pub fn pan_viewport(
     sheet: &dyn SheetView,
     viewport: &mut Viewport,
-    layout: GridLayout,
-) -> ScrollOffset {
-    let clamped = clamped_scroll_offsets_with_layout(sheet, viewport, layout);
-    viewport.scroll_x = clamped.x;
-    viewport.scroll_y = clamped.y;
-    clamped
+    delta_x: f64,
+    delta_y: f64,
+) -> bool {
+    let before = viewport.origin;
+    pan_axis(
+        sheet,
+        Axis::Column,
+        &mut viewport.origin.column,
+        &mut viewport.origin.x_inside_column,
+        delta_x,
+    );
+    pan_axis(
+        sheet,
+        Axis::Row,
+        &mut viewport.origin.row,
+        &mut viewport.origin.y_inside_row,
+        delta_y,
+    );
+    viewport.origin != before
+}
+
+/// Re-normalizes inside-cell offsets after dimension changes.
+pub fn normalize_viewport_origin(sheet: &dyn SheetView, viewport: &mut Viewport) -> bool {
+    pan_viewport(sheet, viewport, 0.0, 0.0)
+}
+
+/// Adjusts a viewport so `position` is fully visible where possible.
+///
+/// The supplied layout must have been prepared from the viewport's current
+/// origin. The caller should prepare a fresh layout when this returns `true`.
+pub fn ensure_cell_visible(
+    sheet: &dyn SheetView,
+    viewport: &mut Viewport,
+    layout: &VisibleLayout,
+    position: CellPosition,
+) -> bool {
+    ensure_cell_visible_with_grid_layout(sheet, viewport, layout, position, DEFAULT_GRID_LAYOUT)
+}
+
+/// Adjusts a viewport for a cell using a particular grid layout.
+pub fn ensure_cell_visible_with_grid_layout(
+    sheet: &dyn SheetView,
+    viewport: &mut Viewport,
+    layout: &VisibleLayout,
+    position: CellPosition,
+    grid_layout: GridLayout,
+) -> bool {
+    if position.row == u64::MAX || position.column == u64::MAX {
+        return false;
+    }
+    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
+    let before = viewport.origin;
+    ensure_axis_visible(
+        sheet,
+        Axis::Column,
+        &layout.columns,
+        position.column,
+        body.x,
+        body.width,
+        &mut viewport.origin.column,
+        &mut viewport.origin.x_inside_column,
+    );
+    ensure_axis_visible(
+        sheet,
+        Axis::Row,
+        &layout.rows,
+        position.row,
+        body.y,
+        body.height,
+        &mut viewport.origin.row,
+        &mut viewport.origin.y_inside_row,
+    );
+    viewport.origin != before
 }
 
 /// Converts a zero-based column index to a spreadsheet column label.
 ///
-/// For example, columns `0`, `25`, and `26` become `A`, `Z`, and `AA`.
-#[must_use]
-pub fn column_label(column: u32) -> String {
-    let mut value = u64::from(column) + 1;
-    let mut reversed = Vec::with_capacity(7);
-
+/// The exclusive `u64::MAX` boundary returns a typed error instead of wrapping.
+pub fn column_label(column: u64) -> Result<String, ColumnLabelError> {
+    let mut value = column
+        .checked_add(1)
+        .ok_or(ColumnLabelError::CoordinateOverflow)?;
+    let mut reversed = Vec::with_capacity(14);
     while value > 0 {
         value -= 1;
-        reversed.push(b'A' + (value % 26) as u8);
+        let remainder = u8::try_from(value % 26).expect("base-26 remainder fits in u8");
+        reversed.push(b'A' + remainder);
         value /= 26;
     }
-
     reversed.reverse();
-    reversed.into_iter().map(char::from).collect()
+    Ok(reversed.into_iter().map(char::from).collect())
 }
 
-fn visible_axis_range(
+fn visible_axis_layout(
     sheet: &dyn SheetView,
     axis: Axis,
-    scroll: f64,
-    viewport_extent: f32,
+    anchor_index: u64,
+    inside: f64,
+    body_start: f32,
+    body_extent: f32,
     overscan: u32,
-) -> AxisRange {
-    if viewport_extent <= 0.0 {
-        return AxisRange::EMPTY;
+) -> Vec<AxisCellLayout> {
+    if body_extent <= 0.0 || !body_extent.is_finite() {
+        return Vec::new();
     }
 
-    let count = axis.count();
-    let start = first_cell_intersecting_offset(sheet, axis, scroll);
-    if start >= count {
-        return AxisRange {
-            start: count,
-            end: count,
+    let anchor_index = anchor_index.min(LAST_CELL_INDEX);
+    let mut cells = Vec::new();
+    let anchor_start = f64::from(body_start) - inside;
+    let mut leading = Vec::new();
+    let mut leading_index = anchor_index;
+    let mut leading_start = anchor_start;
+    for _ in 0..overscan.min(MAX_LEADING_OVERSCAN) {
+        if leading_index == 0 {
+            break;
+        }
+        let previous = leading_index.saturating_sub(1);
+        let Some(size) = axis.size(sheet, previous) else {
+            break;
         };
+        leading_start -= f64::from(size);
+        leading.push(AxisCellLayout {
+            index: previous,
+            screen_start: finite_f64_to_f32(leading_start),
+            size,
+        });
+        leading_index = previous;
     }
+    leading.reverse();
+    cells.extend(leading);
 
-    let end_offset = scroll + f64::from(viewport_extent);
-    let mut end = first_boundary_at_or_after(sheet, axis, end_offset);
+    let body_end = f64::from(body_start) + f64::from(body_extent);
+    let mut index = anchor_index;
+    let mut screen_start = anchor_start;
+    let mut trailing_left = overscan.min(MAX_LEADING_OVERSCAN);
+    while cells.len() < LAYOUT_CELL_LIMIT {
+        let Some(size) = axis.size(sheet, index) else {
+            break;
+        };
+        cells.push(AxisCellLayout {
+            index,
+            screen_start: finite_f64_to_f32(screen_start),
+            size,
+        });
+        screen_start += f64::from(size);
 
-    // At very large offsets, adding an extremely small viewport extent can
-    // round back to the same value.  A non-empty viewport still intersects the
-    // starting cell.
-    if end <= start {
-        end = start.saturating_add(1).min(count);
-    }
-
-    AxisRange {
-        start: start.saturating_sub(overscan),
-        end: end.saturating_add(overscan).min(count),
-    }
-}
-
-fn first_cell_intersecting_offset(sheet: &dyn SheetView, axis: Axis, offset: f64) -> u32 {
-    let mut low = 0;
-    let mut high = axis.count();
-
-    // Find the first cell whose trailing boundary is strictly after `offset`.
-    // Strictness makes a point exactly on a grid line belong to the cell after
-    // that line, which also matches Rect's half-open containment rule.
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if axis.offset(sheet, middle + 1) <= offset {
-            low = middle + 1;
-        } else {
-            high = middle;
+        let Some(next) = index.checked_add(1).filter(|next| *next < u64::MAX) else {
+            break;
+        };
+        index = next;
+        if screen_start < body_end {
+            continue;
         }
-    }
-
-    low
-}
-
-fn first_boundary_at_or_after(sheet: &dyn SheetView, axis: Axis, offset: f64) -> u32 {
-    let mut low = 0;
-    let mut high = axis.count();
-
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if axis.offset(sheet, middle) < offset {
-            low = middle + 1;
-        } else {
-            high = middle;
+        if trailing_left == 0 {
+            break;
         }
+        trailing_left -= 1;
     }
-
-    low
+    cells
 }
 
-fn cell_at_offset(sheet: &dyn SheetView, axis: Axis, offset: f64) -> Option<u32> {
-    if !offset.is_finite() || offset < 0.0 {
-        return None;
-    }
-
-    let index = first_cell_intersecting_offset(sheet, axis, offset);
-    (index < axis.count()).then_some(index)
+fn region_axis(cells: &[AxisCellLayout], fallback: u64) -> (u64, u64) {
+    let Some(first) = cells.first() else {
+        let boundary = fallback.min(LAST_CELL_INDEX);
+        return (boundary, boundary);
+    };
+    let last = cells.last().expect("a first axis cell implies a last cell");
+    (first.index, last.index.saturating_add(1))
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ResizeBoundaryHit {
-    resized_index: u32,
-    distance: f64,
+    resized_index: u64,
+    distance: f32,
 }
 
-fn resize_boundary_at_offset(
-    sheet: &dyn SheetView,
-    axis: Axis,
-    offset: f64,
+fn resize_boundary(
+    cells: &[AxisCellLayout],
+    coordinate: f32,
     tolerance: f32,
 ) -> Option<ResizeBoundaryHit> {
-    if !offset.is_finite() || offset < 0.0 {
-        return None;
-    }
-
-    // Search only the resizable trailing boundaries 1..=count. This also
-    // keeps the final separator hittable from the blank side when an entire
-    // unusually small sheet fits inside the viewport.
-    let count = axis.count();
-    let mut low = 1;
-    let mut high = count + 1;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if middle <= count && axis.offset(sheet, middle) < offset {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-
-    let tolerance = f64::from(tolerance);
-    let mut nearest = (low <= count).then(|| (low, (axis.offset(sheet, low) - offset).abs()));
-    if low > 1 {
-        let boundary = (low - 1).min(count);
-        let distance = (offset - axis.offset(sheet, boundary)).abs();
-        if nearest.is_none_or(|(_, nearest_distance)| distance < nearest_distance) {
-            nearest = Some((boundary, distance));
-        }
-    }
-
-    nearest
-        .filter(|(_, distance)| *distance <= tolerance)
-        .map(|(boundary, distance)| ResizeBoundaryHit {
-            resized_index: boundary - 1,
-            distance,
+    cells
+        .iter()
+        .map(|cell| ResizeBoundaryHit {
+            resized_index: cell.index,
+            distance: (cell.screen_end() - coordinate).abs(),
         })
+        .filter(|hit| hit.distance <= tolerance)
+        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+}
+
+fn normalized_axis_copy(
+    sheet: &dyn SheetView,
+    axis: Axis,
+    mut index: u64,
+    mut inside: f64,
+) -> (u64, f64) {
+    pan_axis(sheet, axis, &mut index, &mut inside, 0.0);
+    (index, inside)
+}
+
+fn pan_axis(sheet: &dyn SheetView, axis: Axis, index: &mut u64, inside: &mut f64, delta: f64) {
+    *index = (*index).min(LAST_CELL_INDEX);
+    if !inside.is_finite() {
+        *inside = 0.0;
+    }
+    if !delta.is_finite() {
+        return;
+    }
+    *inside += delta;
+    if !inside.is_finite() {
+        if delta.is_sign_positive() {
+            *index = LAST_CELL_INDEX;
+            *inside = axis
+                .size(sheet, axis_index(*index))
+                .map_or(0.0, |size| maximum_inside(f64::from(size)));
+        } else {
+            *index = 0;
+            *inside = 0.0;
+        }
+        return;
+    }
+
+    for _ in 0..AXIS_WALK_LIMIT {
+        let Some(size) = axis.size(sheet, axis_index(*index)).map(f64::from) else {
+            *inside = 0.0;
+            return;
+        };
+        if *inside >= size {
+            if *index == LAST_CELL_INDEX {
+                *inside = maximum_inside(size);
+                return;
+            }
+            *inside -= size;
+            *index = index.saturating_add(1).min(LAST_CELL_INDEX);
+        } else if *inside < 0.0 {
+            if *index == 0 {
+                *inside = 0.0;
+                return;
+            }
+            *index = index.saturating_sub(1);
+            let Some(previous_size) = axis.size(sheet, axis_index(*index)).map(f64::from) else {
+                *inside = 0.0;
+                return;
+            };
+            *inside += previous_size;
+        } else {
+            return;
+        }
+    }
+
+    fast_normalize_axis(sheet, axis, index, inside);
+}
+
+fn fast_normalize_axis(sheet: &dyn SheetView, axis: Axis, index: &mut u64, inside: &mut f64) {
+    let Some(step) = axis.size(sheet, axis_index(*index)).map(f64::from) else {
+        *inside = 0.0;
+        return;
+    };
+    if *inside >= step && *index < LAST_CELL_INDEX {
+        let estimated = f64_to_u64_saturating((*inside / step).floor()).max(1);
+        let jump = estimated.min(LAST_CELL_INDEX.saturating_sub(*index));
+        *index = index.saturating_add(jump).min(LAST_CELL_INDEX);
+        *inside -= (jump as f64) * step;
+    } else if *inside < 0.0 && *index > 0 {
+        let estimated = f64_to_u64_saturating(((-*inside) / step).ceil()).max(1);
+        let jump = estimated.min(*index);
+        *index = index.saturating_sub(jump);
+        *inside += (jump as f64) * step;
+    }
+
+    for _ in 0..AXIS_WALK_LIMIT {
+        let Some(size) = axis.size(sheet, axis_index(*index)).map(f64::from) else {
+            *inside = 0.0;
+            return;
+        };
+        if *inside >= size && *index < LAST_CELL_INDEX {
+            *inside -= size;
+            *index = index.saturating_add(1).min(LAST_CELL_INDEX);
+        } else if *inside < 0.0 && *index > 0 {
+            *index = index.saturating_sub(1);
+            *inside += axis.size(sheet, axis_index(*index)).map_or(0.0, f64::from);
+        } else {
+            if *index == 0 && *inside < 0.0 {
+                *inside = 0.0;
+            } else if *index == LAST_CELL_INDEX && *inside >= size {
+                *inside = maximum_inside(size);
+            }
+            return;
+        }
+    }
+
+    // A pathological SheetView cannot keep normalization unbounded.
+    let size = axis.size(sheet, axis_index(*index)).map_or(1.0, f64::from);
+    *inside = inside.clamp(0.0, maximum_inside(size));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_axis_visible(
+    sheet: &dyn SheetView,
+    axis: Axis,
+    cells: &[AxisCellLayout],
+    target: u64,
+    body_start: f32,
+    body_extent: f32,
+    origin_index: &mut u64,
+    inside: &mut f64,
+) {
+    if body_extent <= 0.0 || !body_extent.is_finite() {
+        return;
+    }
+    if let Some(cell) = cells.iter().find(|cell| cell.index == target) {
+        let body_end = body_start + body_extent;
+        if cell.screen_start < body_start {
+            *origin_index = target;
+            *inside = 0.0;
+        } else if cell.screen_end() > body_end {
+            pan_axis(
+                sheet,
+                axis,
+                origin_index,
+                inside,
+                f64::from(cell.screen_end() - body_end),
+            );
+        }
+        return;
+    }
+
+    if target < *origin_index {
+        *origin_index = target;
+        *inside = 0.0;
+        return;
+    }
+    let (aligned_index, aligned_inside) =
+        align_target_trailing_edge(sheet, axis, target, f64::from(body_extent));
+    *origin_index = aligned_index;
+    *inside = aligned_inside;
+}
+
+fn align_target_trailing_edge(
+    sheet: &dyn SheetView,
+    axis: Axis,
+    target: u64,
+    extent: f64,
+) -> (u64, f64) {
+    let mut index = target.min(LAST_CELL_INDEX);
+    let Some(target_size) = axis.size(sheet, index).map(f64::from) else {
+        return (index, 0.0);
+    };
+    let mut accumulated = target_size;
+    for _ in 0..AXIS_WALK_LIMIT {
+        if accumulated >= extent || index == 0 {
+            return (index, (accumulated - extent).max(0.0));
+        }
+        index = index.saturating_sub(1);
+        let Some(size) = axis.size(sheet, index).map(f64::from) else {
+            return (target, 0.0);
+        };
+        accumulated += size;
+    }
+    (target, (target_size - extent).max(0.0))
+}
+
+fn axis_index(index: u64) -> u64 {
+    index.min(LAST_CELL_INDEX)
+}
+
+fn maximum_inside(size: f64) -> f64 {
+    (size - (size.abs() * f64::EPSILON).max(f64::EPSILON)).max(0.0)
 }
 
 fn finite_non_negative(value: f32) -> f32 {
@@ -748,29 +928,25 @@ fn finite_non_negative(value: f32) -> f32 {
     }
 }
 
-fn finite_non_negative_f64(value: f64) -> f64 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
+fn finite_f64_to_f32(value: f64) -> f32 {
+    if value.is_nan() {
         0.0
+    } else if value >= f64::from(f32::MAX) {
+        f32::MAX
+    } else if value <= f64::from(f32::MIN) {
+        f32::MIN
+    } else {
+        value as f32
     }
 }
 
-fn usable_scroll(value: f64) -> f64 {
-    if value.is_nan() || value <= 0.0 {
-        0.0
+fn f64_to_u64_saturating(value: f64) -> u64 {
+    if !value.is_finite() || value >= u64::MAX as f64 {
+        u64::MAX
+    } else if value <= 0.0 {
+        0
     } else {
-        value
-    }
-}
-
-fn clamp_scroll_component(value: f64, maximum: f64) -> f64 {
-    if value.is_nan() || value <= 0.0 {
-        0.0
-    } else if !value.is_finite() || value >= maximum {
-        maximum
-    } else {
-        value
+        value as u64
     }
 }
 
@@ -778,7 +954,7 @@ fn clamp_scroll_component(value: f64, maximum: f64) -> f64 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use spreadsheet_core::{Cell, DEFAULT_COLUMN_WIDTH, Sheet};
+    use spreadsheet_core::Cell;
 
     use super::*;
 
@@ -786,28 +962,19 @@ mod tests {
         active: CellPosition,
         default_row_height: f32,
         default_column_width: f32,
-        row_heights: BTreeMap<u32, f32>,
-        column_widths: BTreeMap<u32, f32>,
+        row_heights: BTreeMap<u64, f32>,
+        column_widths: BTreeMap<u64, f32>,
     }
 
     impl MockSheet {
         fn uniform() -> Self {
             Self {
-                active: CellPosition { row: 0, column: 0 },
+                active: CellPosition::new(0, 0),
                 default_row_height: 20.0,
                 default_column_width: 100.0,
                 row_heights: BTreeMap::new(),
                 column_widths: BTreeMap::new(),
             }
-        }
-
-        fn axis_offset(boundary: u32, default_size: f32, overrides: &BTreeMap<u32, f32>) -> f64 {
-            let base = f64::from(boundary) * f64::from(default_size);
-            overrides
-                .range(..boundary)
-                .fold(base, |offset, (_, custom_size)| {
-                    offset + f64::from(*custom_size) - f64::from(default_size)
-                })
         }
     }
 
@@ -820,637 +987,266 @@ mod tests {
             self.active
         }
 
-        fn row_height(&self, row: u32) -> f32 {
+        fn row_height(&self, row: u64) -> f32 {
             self.row_heights
                 .get(&row)
                 .copied()
                 .unwrap_or(self.default_row_height)
         }
 
-        fn column_width(&self, column: u32) -> f32 {
+        fn column_width(&self, column: u64) -> f32 {
             self.column_widths
                 .get(&column)
                 .copied()
                 .unwrap_or(self.default_column_width)
         }
-
-        fn row_offset(&self, row: u32) -> f64 {
-            Self::axis_offset(row, self.default_row_height, &self.row_heights)
-        }
-
-        fn column_offset(&self, column: u32) -> f64 {
-            Self::axis_offset(column, self.default_column_width, &self.column_widths)
-        }
     }
 
-    fn viewport(scroll_x: f64, scroll_y: f64) -> Viewport {
+    fn viewport(origin: ViewportOrigin, width: f32, height: f32) -> Viewport {
         Viewport {
-            scroll_x,
-            scroll_y,
-            width: ROW_HEADER_WIDTH + 300.0,
-            height: COLUMN_HEADER_HEIGHT + 60.0,
+            origin,
+            width,
+            height,
             scale_factor: 1.0,
         }
     }
 
-    fn no_overscan_layout() -> GridLayout {
-        GridLayout {
-            overscan_rows: 0,
-            overscan_columns: 0,
-            ..DEFAULT_GRID_LAYOUT
-        }
+    fn indices(cells: &[AxisCellLayout]) -> Vec<u64> {
+        cells.iter().map(|cell| cell.index).collect()
     }
 
     #[test]
-    fn column_labels_follow_spreadsheet_notation() {
-        assert_eq!(column_label(0), "A");
-        assert_eq!(column_label(25), "Z");
-        assert_eq!(column_label(26), "AA");
-        assert_eq!(column_label(27), "AB");
-        assert_eq!(column_label(701), "ZZ");
-        assert_eq!(column_label(702), "AAA");
-    }
-
-    #[test]
-    fn column_labels_support_the_last_sheet_column() {
-        assert_eq!(column_label(MAX_COLUMNS - 1), "XFD");
-    }
-
-    #[test]
-    fn visible_range_without_scrolling_matches_body_extent() {
+    fn visible_layout_has_exactly_one_trailing_overscan_cell() {
         let sheet = MockSheet::uniform();
-        let range = visible_range_with_layout(&sheet, &viewport(0.0, 0.0), no_overscan_layout());
+        let view = viewport(ViewportOrigin::default(), ROW_HEADER_WIDTH + 250.0, 84.0);
+        let layout = visible_layout(&sheet, &view);
 
-        assert_eq!(range.rows, AxisRange { start: 0, end: 3 });
-        assert_eq!(range.columns, AxisRange { start: 0, end: 3 });
+        assert_eq!(indices(&layout.columns), vec![0, 1, 2, 3]);
+        assert_eq!(indices(&layout.rows), vec![0, 1, 2, 3]);
+        assert_eq!(layout.region.start_column, 0);
+        assert_eq!(layout.region.end_column, 4);
     }
 
     #[test]
-    fn visible_range_uses_half_open_grid_boundaries() {
-        let sheet = MockSheet::uniform();
-        let range = visible_range_with_layout(&sheet, &viewport(100.0, 20.0), no_overscan_layout());
-
-        assert_eq!(range.rows, AxisRange { start: 1, end: 4 });
-        assert_eq!(range.columns, AxisRange { start: 1, end: 4 });
-    }
-
-    #[test]
-    fn visible_range_includes_partially_visible_cells() {
-        let sheet = MockSheet::uniform();
-        let range = visible_range_with_layout(&sheet, &viewport(50.0, 10.0), no_overscan_layout());
-
-        assert_eq!(range.rows, AxisRange { start: 0, end: 4 });
-        assert_eq!(range.columns, AxisRange { start: 0, end: 4 });
-    }
-
-    #[test]
-    fn visible_range_accounts_for_variable_dimensions() {
+    fn anchored_custom_sizes_and_leading_overscan_are_preserved() {
         let mut sheet = MockSheet::uniform();
-        sheet.row_heights.insert(1, 40.0);
-        sheet.column_widths.insert(0, 50.0);
-        sheet.column_widths.insert(1, 150.0);
-        let mut view = viewport(60.0, 25.0);
-        view.width = ROW_HEADER_WIDTH + 100.0;
-        view.height = COLUMN_HEADER_HEIGHT + 40.0;
-
-        let range = visible_range_with_layout(&sheet, &view, no_overscan_layout());
-
-        assert_eq!(range.rows, AxisRange { start: 1, end: 3 });
-        assert_eq!(range.columns, AxisRange { start: 1, end: 2 });
-    }
-
-    #[test]
-    fn visible_range_can_jump_near_finite_sheet_limits() {
-        let sheet = MockSheet::uniform();
-        let first_row = MAX_ROWS - 10;
-        let first_column = MAX_COLUMNS - 5;
+        sheet.column_widths.insert(7, 120.0);
+        sheet.column_widths.insert(6, 80.0);
+        sheet.row_heights.insert(5, 35.0);
+        sheet.row_heights.insert(4, 15.0);
         let view = viewport(
-            f64::from(first_column) * f64::from(sheet.default_column_width),
-            f64::from(first_row) * f64::from(sheet.default_row_height),
+            ViewportOrigin {
+                row: 5,
+                column: 7,
+                x_inside_column: 25.0,
+                y_inside_row: 5.0,
+            },
+            300.0,
+            120.0,
         );
+        let layout = visible_layout(&sheet, &view);
 
-        let range = visible_range_with_layout(&sheet, &view, no_overscan_layout());
-
-        assert_eq!(
-            range.rows,
-            AxisRange {
-                start: first_row,
-                end: first_row + 3,
-            }
-        );
-        assert_eq!(
-            range.columns,
-            AxisRange {
-                start: first_column,
-                end: first_column + 3,
-            }
-        );
+        assert_eq!(layout.columns[0].index, 6);
+        assert_eq!(layout.columns[1].index, 7);
+        assert_eq!(layout.columns[1].screen_start, ROW_HEADER_WIDTH - 25.0);
+        assert_eq!(layout.columns[1].size, 120.0);
+        assert_eq!(layout.rows[0].index, 4);
+        assert_eq!(layout.rows[1].screen_start, COLUMN_HEADER_HEIGHT - 5.0);
+        assert_eq!(layout.rows[1].size, 35.0);
     }
 
     #[test]
-    fn default_visible_range_adds_bounded_overscan() {
+    fn layout_near_u64_boundary_never_wraps() {
         let sheet = MockSheet::uniform();
-        let at_origin = visible_range(&sheet, &viewport(0.0, 0.0));
-        let scrolled = visible_range(&sheet, &viewport(100.0, 20.0));
+        let view = viewport(
+            ViewportOrigin {
+                row: u64::MAX - 2,
+                column: u64::MAX - 2,
+                x_inside_column: 0.0,
+                y_inside_row: 0.0,
+            },
+            500.0,
+            200.0,
+        );
+        let layout = visible_layout(&sheet, &view);
 
-        assert_eq!(at_origin.rows, AxisRange { start: 0, end: 4 });
-        assert_eq!(at_origin.columns, AxisRange { start: 0, end: 4 });
-        assert_eq!(scrolled.rows, AxisRange { start: 0, end: 5 });
-        assert_eq!(scrolled.columns, AxisRange { start: 0, end: 5 });
+        assert_eq!(
+            indices(&layout.columns),
+            vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1]
+        );
+        assert_eq!(
+            indices(&layout.rows),
+            vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1]
+        );
+        assert_eq!(layout.region.end_row, u64::MAX);
+        assert_eq!(layout.region.end_column, u64::MAX);
     }
 
     #[test]
-    fn zero_sized_grid_body_has_empty_visible_axes() {
+    fn exact_grid_boundary_hits_the_following_cell() {
         let sheet = MockSheet::uniform();
-        let view = Viewport {
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-            width: ROW_HEADER_WIDTH,
-            height: COLUMN_HEADER_HEIGHT,
-            scale_factor: 2.0,
-        };
-
-        let range = visible_range(&sheet, &view);
-
-        assert!(range.rows.is_empty());
-        assert!(range.columns.is_empty());
-    }
-
-    #[test]
-    fn cell_rectangle_accounts_for_headers_and_scroll() {
-        let sheet = MockSheet::uniform();
-        let rect = cell_to_screen_rect(
-            &sheet,
-            CellPosition { row: 2, column: 3 },
-            &viewport(50.0, 10.0),
-        );
-
-        assert_eq!(
-            rect,
-            Some(Rect {
-                x: ROW_HEADER_WIDTH + 250.0,
-                y: COLUMN_HEADER_HEIGHT + 30.0,
-                width: 100.0,
-                height: 20.0,
-            })
-        );
-    }
-
-    #[test]
-    fn cell_rectangle_rejects_positions_beyond_sheet_limits() {
-        let sheet = MockSheet::uniform();
-
-        assert_eq!(
-            cell_to_screen_rect(
-                &sheet,
-                CellPosition {
-                    row: MAX_ROWS,
-                    column: 0,
-                },
-                &viewport(0.0, 0.0),
-            ),
-            None
-        );
-        assert_eq!(
-            cell_to_screen_rect(
-                &sheet,
-                CellPosition {
-                    row: 0,
-                    column: MAX_COLUMNS,
-                },
-                &viewport(0.0, 0.0),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn last_row_custom_height_matches_boundary_rectangle_and_hit_testing() {
-        let mut sheet = Sheet::new();
-        let last_row = MAX_ROWS - 1;
-        assert!(sheet.set_row_height(last_row, 25.0).is_ok());
-        let row_start = sheet.row_offset(last_row);
-        let row_end = sheet.row_offset(MAX_ROWS);
-        let view = Viewport {
-            scroll_x: 0.0,
-            scroll_y: row_start,
-            width: ROW_HEADER_WIDTH + 100.0,
-            height: COLUMN_HEADER_HEIGHT + 30.0,
-            scale_factor: 1.0,
-        };
-
-        assert_eq!(row_end - row_start, 25.0);
-        assert_eq!(
-            cell_to_screen_rect(&sheet, CellPosition::new(last_row, 0), &view),
-            Some(Rect {
-                x: ROW_HEADER_WIDTH,
-                y: COLUMN_HEADER_HEIGHT,
-                width: DEFAULT_COLUMN_WIDTH,
-                height: 25.0,
-            })
-        );
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH + 1.0,
-                COLUMN_HEADER_HEIGHT + 24.5,
-                &view,
-            ),
-            Some(CellPosition::new(last_row, 0))
-        );
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH + 1.0,
-                COLUMN_HEADER_HEIGHT + 25.0,
-                &view,
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn hit_test_without_scrolling_selects_expected_cell() {
-        let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
+        let view = viewport(ViewportOrigin::default(), 400.0, 200.0);
+        let layout = visible_layout(&sheet, &view);
 
         assert_eq!(
             hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH + 250.0,
-                COLUMN_HEADER_HEIGHT + 45.0,
-                &view,
-            ),
-            Some(CellPosition { row: 2, column: 2 })
-        );
-    }
-
-    #[test]
-    fn hit_test_accounts_for_horizontal_scrolling() {
-        let sheet = MockSheet::uniform();
-        let view = viewport(110.0, 0.0);
-
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH + 5.0,
-                COLUMN_HEADER_HEIGHT + 5.0,
-                &view,
-            ),
-            Some(CellPosition { row: 0, column: 1 })
-        );
-    }
-
-    #[test]
-    fn hit_test_accounts_for_vertical_scrolling() {
-        let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 45.0);
-
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH + 5.0,
-                COLUMN_HEADER_HEIGHT + 1.0,
-                &view,
-            ),
-            Some(CellPosition { row: 2, column: 0 })
-        );
-    }
-
-    #[test]
-    fn hit_test_rejects_headers_and_window_edges() {
-        let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
-
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH - 1.0,
-                COLUMN_HEADER_HEIGHT + 1.0,
-                &view,
-            ),
-            None
-        );
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
-                ROW_HEADER_WIDTH + 1.0,
-                COLUMN_HEADER_HEIGHT - 1.0,
-                &view,
-            ),
-            None
-        );
-        assert_eq!(
-            hit_test_cell(&sheet, view.width, COLUMN_HEADER_HEIGHT + 1.0, &view),
-            None
-        );
-        assert_eq!(
-            hit_test_cell(&sheet, ROW_HEADER_WIDTH + 1.0, view.height, &view),
-            None
-        );
-    }
-
-    #[test]
-    fn hit_test_honors_custom_header_offsets() {
-        let sheet = MockSheet::uniform();
-        let layout = GridLayout::new(80.0, 30.0, 0);
-        let mut view = viewport(0.0, 0.0);
-        view.width = 380.0;
-        view.height = 90.0;
-
-        assert_eq!(
-            hit_test_cell_with_layout(&sheet, 80.0, 30.0, &view, layout),
-            Some(CellPosition { row: 0, column: 0 })
-        );
-        assert_eq!(
-            hit_test_cell_with_layout(&sheet, 79.999, 30.0, &view, layout),
-            None
-        );
-        assert_eq!(
-            hit_test_cell_with_layout(&sheet, 80.0, 29.999, &view, layout),
-            None
-        );
-    }
-
-    #[test]
-    fn exact_cell_boundary_hits_the_following_cell() {
-        let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
-
-        assert_eq!(
-            hit_test_cell(
-                &sheet,
+                &layout,
                 ROW_HEADER_WIDTH + 100.0,
                 COLUMN_HEADER_HEIGHT + 20.0,
-                &view,
+                &view
             ),
-            Some(CellPosition { row: 1, column: 1 })
+            Some(CellPosition::new(1, 1))
         );
     }
 
     #[test]
-    fn resize_hit_testing_finds_column_and_row_separators() {
+    fn hit_testing_rejects_headers_and_window_edges() {
         let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
+        let view = viewport(ViewportOrigin::default(), 400.0, 200.0);
+        let layout = visible_layout(&sheet, &view);
 
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 98.0,
-                COLUMN_HEADER_HEIGHT / 2.0,
-                &view,
-            ),
-            Some(ResizeHandle::Column(0))
-        );
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH / 2.0,
-                COLUMN_HEADER_HEIGHT + 22.0,
-                &view,
-            ),
-            Some(ResizeHandle::Row(0))
-        );
+        assert_eq!(hit_test_cell(&layout, 20.0, 50.0, &view), None);
+        assert_eq!(hit_test_cell(&layout, 100.0, 10.0, &view), None);
+        assert_eq!(hit_test_cell(&layout, view.width, 50.0, &view), None);
     }
 
     #[test]
-    fn resize_hit_testing_accounts_for_scroll_and_custom_dimensions() {
+    fn resize_handles_use_the_same_custom_layout_boundaries() {
         let mut sheet = MockSheet::uniform();
-        sheet.column_widths.insert(1, 150.0);
-        sheet.row_heights.insert(2, 35.0);
-        let view = viewport(110.0, 45.0);
-
-        // Column 1 ends at sheet offset 250, which is x=196 in this viewport.
-        assert_eq!(
-            hit_test_resize_handle(&sheet, 196.0, 10.0, &view),
-            Some(ResizeHandle::Column(1))
+        sheet.column_widths.insert(10, 135.0);
+        sheet.row_heights.insert(20, 33.0);
+        let view = viewport(
+            ViewportOrigin {
+                row: 20,
+                column: 10,
+                x_inside_column: 5.0,
+                y_inside_row: 3.0,
+            },
+            500.0,
+            300.0,
         );
-        // Row 2 ends at sheet offset 75, which is y=54 in this viewport.
+        let layout = visible_layout(&sheet, &view);
+        let cell = layout.cell_rect(CellPosition::new(20, 10)).unwrap();
+
         assert_eq!(
-            hit_test_resize_handle(&sheet, 20.0, 54.0, &view),
-            Some(ResizeHandle::Row(2))
+            hit_test_resize_handle(&layout, cell.right(), 12.0, &view),
+            Some(ResizeHandle::Column(10))
+        );
+        assert_eq!(
+            hit_test_resize_handle(&layout, 20.0, cell.bottom(), &view),
+            Some(ResizeHandle::Row(20))
         );
     }
 
     #[test]
-    fn resize_hit_testing_works_on_cell_borders_and_rejects_interiors() {
+    fn cell_selection_headers_and_ime_share_prepared_axis_geometry() {
         let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
+        let view = viewport(
+            ViewportOrigin {
+                row: 50,
+                column: 60,
+                x_inside_column: 10.0,
+                y_inside_row: 2.0,
+            },
+            500.0,
+            300.0,
+        );
+        let layout = visible_layout(&sheet, &view);
+        let position = CellPosition::new(50, 60);
+        let cell = cell_to_screen_rect(&layout, position).unwrap();
+        let row = row_header_rect(&layout, position.row, &view).unwrap();
+        let column = column_header_rect(&layout, position.column, &view).unwrap();
+        let ime = visible_cell_rect(&layout, position, &view).unwrap();
 
-        assert_eq!(hit_test_resize_handle(&sheet, 20.0, 10.0, &view), None);
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 98.0,
-                COLUMN_HEADER_HEIGHT + 10.0,
-                &view,
-            ),
-            Some(ResizeHandle::Column(0))
-        );
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 50.0,
-                COLUMN_HEADER_HEIGHT + 18.0,
-                &view,
-            ),
-            Some(ResizeHandle::Row(0))
-        );
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 50.0,
-                COLUMN_HEADER_HEIGHT + 10.0,
-                &view,
-            ),
-            None
-        );
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 50.0,
-                COLUMN_HEADER_HEIGHT / 2.0,
-                &view,
-            ),
-            None
-        );
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH / 2.0,
-                COLUMN_HEADER_HEIGHT + 10.0,
-                &view,
-            ),
-            None
-        );
+        assert_eq!((cell.y, cell.height), (row.y, row.height));
+        assert_eq!((cell.x, cell.width), (column.x, column.width));
+        assert_eq!(ime, cell.intersection(grid_body_rect(&view)).unwrap());
     }
 
     #[test]
-    fn cell_border_intersections_choose_the_nearest_axis() {
+    fn panning_normalizes_custom_sizes_and_clamps_at_a1() {
+        let mut sheet = MockSheet::uniform();
+        sheet.column_widths.insert(0, 40.0);
+        sheet.column_widths.insert(1, 70.0);
+        sheet.row_heights.insert(0, 10.0);
+        sheet.row_heights.insert(1, 30.0);
+        let mut view = viewport(ViewportOrigin::default(), 400.0, 200.0);
+
+        assert!(pan_viewport(&sheet, &mut view, 50.0, 25.0));
+        assert_eq!(view.origin.column, 1);
+        assert_eq!(view.origin.x_inside_column, 10.0);
+        assert_eq!(view.origin.row, 1);
+        assert_eq!(view.origin.y_inside_row, 15.0);
+
+        assert!(pan_viewport(&sheet, &mut view, -1_000.0, -1_000.0));
+        assert_eq!(view.origin, ViewportOrigin::default());
+    }
+
+    #[test]
+    fn panning_at_the_exclusive_boundary_saturates_without_wrapping() {
         let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
+        let mut view = viewport(
+            ViewportOrigin {
+                row: u64::MAX - 1,
+                column: u64::MAX - 1,
+                x_inside_column: 90.0,
+                y_inside_row: 10.0,
+            },
+            400.0,
+            200.0,
+        );
 
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 99.0,
-                COLUMN_HEADER_HEIGHT + 18.0,
-                &view,
-            ),
-            Some(ResizeHandle::Column(0))
-        );
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 97.0,
-                COLUMN_HEADER_HEIGHT + 19.0,
-                &view,
-            ),
-            Some(ResizeHandle::Row(0))
-        );
-        // Exact ties consistently favor the vertical separator.
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 100.0,
-                COLUMN_HEADER_HEIGHT + 20.0,
-                &view,
-            ),
-            Some(ResizeHandle::Column(0))
-        );
+        assert!(pan_viewport(&sheet, &mut view, 10_000.0, 10_000.0));
+        assert_eq!(view.origin.column, u64::MAX - 1);
+        assert_eq!(view.origin.row, u64::MAX - 1);
+        assert!(view.origin.x_inside_column < 100.0);
+        assert!(view.origin.y_inside_row < 20.0);
     }
 
     #[test]
-    fn cell_border_resize_hit_testing_accounts_for_scrolling() {
+    fn ensure_visible_uses_prepared_layout_then_requests_rebuild() {
         let sheet = MockSheet::uniform();
-        let view = viewport(110.0, 45.0);
+        let mut view = viewport(ViewportOrigin::default(), ROW_HEADER_WIDTH + 250.0, 84.0);
+        let layout = visible_layout(&sheet, &view);
 
-        // Column 1 ends at sheet offset 200 and appears at body x + 90.
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 90.0,
-                COLUMN_HEADER_HEIGHT + 8.0,
-                &view,
-            ),
-            Some(ResizeHandle::Column(1))
-        );
-        // Row 2 ends at sheet offset 60 and appears at body y + 15.
-        assert_eq!(
-            hit_test_resize_handle(
-                &sheet,
-                ROW_HEADER_WIDTH + 40.0,
-                COLUMN_HEADER_HEIGHT + 15.0,
-                &view,
-            ),
-            Some(ResizeHandle::Row(2))
-        );
+        assert!(ensure_cell_visible(
+            &sheet,
+            &mut view,
+            &layout,
+            CellPosition::new(100, 200)
+        ));
+        let rebuilt = visible_layout(&sheet, &view);
+        let rect = rebuilt.cell_rect(CellPosition::new(100, 200)).unwrap();
+        let body = grid_body_rect(&view);
+        assert!(rect.x >= body.x && rect.right() <= body.right());
+        assert!(rect.y >= body.y && rect.bottom() <= body.bottom());
     }
 
     #[test]
-    fn resize_hit_testing_honors_custom_layout_and_tolerance() {
+    fn zero_sized_grid_body_has_empty_axes_and_region() {
         let sheet = MockSheet::uniform();
-        let layout = GridLayout::new(80.0, 30.0, 0);
-        let mut view = viewport(0.0, 0.0);
-        view.width = 380.0;
-        view.height = 90.0;
+        let view = viewport(
+            ViewportOrigin::default(),
+            ROW_HEADER_WIDTH,
+            COLUMN_HEADER_HEIGHT,
+        );
+        let layout = visible_layout(&sheet, &view);
 
-        assert_eq!(
-            hit_test_resize_handle_with_layout(&sheet, 181.0, 15.0, &view, layout, 1.0,),
-            Some(ResizeHandle::Column(0))
-        );
-        assert_eq!(
-            hit_test_resize_handle_with_layout(&sheet, 182.0, 15.0, &view, layout, 1.0,),
-            None
-        );
+        assert!(layout.rows.is_empty());
+        assert!(layout.columns.is_empty());
+        assert_eq!(layout.region.start_row, layout.region.end_row);
+        assert_eq!(layout.region.start_column, layout.region.end_column);
     }
 
     #[test]
-    fn final_resize_separator_is_hittable_from_the_blank_side() {
-        let sheet = Sheet::with_default_dimensions(0.000_01, 0.01);
-        assert!(sheet.is_ok());
-        let sheet = sheet.unwrap_or_default();
-        let view = viewport(0.0, 0.0);
-        let final_column_x = ROW_HEADER_WIDTH + sheet.column_offset(MAX_COLUMNS) as f32 + 1.0;
-        let final_row_y = COLUMN_HEADER_HEIGHT + sheet.row_offset(MAX_ROWS) as f32 + 1.0;
-
+    fn column_labels_use_u64_and_report_the_exclusive_boundary() {
+        assert_eq!(column_label(0).unwrap(), "A");
+        assert_eq!(column_label(25).unwrap(), "Z");
+        assert_eq!(column_label(26).unwrap(), "AA");
+        assert!(!column_label(u64::MAX - 1).unwrap().is_empty());
         assert_eq!(
-            hit_test_resize_handle(&sheet, final_column_x, 10.0, &view),
-            Some(ResizeHandle::Column(MAX_COLUMNS - 1))
-        );
-        assert_eq!(
-            hit_test_resize_handle(&sheet, 20.0, final_row_y, &view),
-            Some(ResizeHandle::Row(MAX_ROWS - 1))
-        );
-    }
-
-    #[test]
-    fn scroll_limits_reserve_the_grid_body_extent() {
-        let sheet = MockSheet::uniform();
-        let view = viewport(0.0, 0.0);
-
-        let limits = max_scroll_offsets(&sheet, &view);
-
-        assert_eq!(
-            limits.x,
-            f64::from(MAX_COLUMNS) * f64::from(sheet.default_column_width) - 300.0
-        );
-        assert_eq!(
-            limits.y,
-            f64::from(MAX_ROWS) * f64::from(sheet.default_row_height) - 60.0
-        );
-    }
-
-    #[test]
-    fn scroll_limits_remain_finite_for_largest_f32_dimensions() {
-        let sheet = Sheet::with_default_dimensions(f32::MAX, f32::MAX);
-        assert!(sheet.is_ok());
-        let sheet = sheet.unwrap_or_default();
-        let limits = max_scroll_offsets(&sheet, &viewport(0.0, 0.0));
-
-        assert!(limits.x.is_finite());
-        assert!(limits.y.is_finite());
-        assert!(limits.x > f64::from(f32::MAX));
-        assert!(limits.y > f64::from(f32::MAX));
-    }
-
-    #[test]
-    fn scroll_clamping_handles_negative_and_non_finite_input() {
-        let sheet = MockSheet::uniform();
-        let mut negative = viewport(-20.0, f64::NAN);
-        assert_eq!(
-            clamp_viewport_scroll(&sheet, &mut negative),
-            ScrollOffset { x: 0.0, y: 0.0 }
-        );
-
-        let mut infinite = viewport(f64::INFINITY, f64::INFINITY);
-        let limits = max_scroll_offsets(&sheet, &infinite);
-        assert_eq!(clamp_viewport_scroll(&sheet, &mut infinite), limits);
-    }
-
-    #[test]
-    fn rectangle_intersection_produces_a_clip_rectangle() {
-        let left = Rect {
-            x: 10.0,
-            y: 20.0,
-            width: 50.0,
-            height: 40.0,
-        };
-        let right = Rect {
-            x: 40.0,
-            y: 10.0,
-            width: 30.0,
-            height: 30.0,
-        };
-
-        assert_eq!(
-            left.intersection(right),
-            Some(Rect {
-                x: 40.0,
-                y: 20.0,
-                width: 20.0,
-                height: 20.0,
-            })
+            column_label(u64::MAX),
+            Err(ColumnLabelError::CoordinateOverflow)
         );
     }
 }

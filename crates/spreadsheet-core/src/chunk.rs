@@ -1,0 +1,440 @@
+//! Sparse logical chunk addressing and decoded data.
+//!
+//! A missing cell record is a completely default empty cell. A missing chunk
+//! means its entire logical region is empty. [`DecodedChunk`] therefore stores
+//! only populated cells and never allocates logical padding.
+
+use std::{
+    collections::{HashMap, HashSet},
+    mem::size_of,
+};
+
+use crate::{Cell, CellPosition, CellValue, SheetError};
+
+/// Logical rows in the settled default chunk shape.
+pub const DEFAULT_CHUNK_ROWS: u32 = 4096;
+
+/// Logical columns in the settled default chunk shape.
+pub const DEFAULT_CHUNK_COLUMNS: u32 = 64;
+
+/// A validated half-open logical cell region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CellRegion {
+    /// Inclusive first row.
+    pub start_row: u64,
+    /// Exclusive last row boundary.
+    pub end_row: u64,
+    /// Inclusive first column.
+    pub start_column: u64,
+    /// Exclusive last column boundary.
+    pub end_column: u64,
+}
+
+impl CellRegion {
+    /// Creates a half-open region after validating its boundary ordering.
+    pub const fn new(
+        start_row: u64,
+        end_row: u64,
+        start_column: u64,
+        end_column: u64,
+    ) -> Result<Self, SheetError> {
+        if start_row <= end_row && start_column <= end_column {
+            Ok(Self {
+                start_row,
+                end_row,
+                start_column,
+                end_column,
+            })
+        } else {
+            Err(SheetError::InvalidCellRegion)
+        }
+    }
+
+    /// Creates the one-cell region containing `position`.
+    pub fn single(position: CellPosition) -> Result<Self, SheetError> {
+        if !position.is_valid() {
+            return Err(SheetError::CoordinateOverflow);
+        }
+        Self::new(
+            position.row,
+            position
+                .row
+                .checked_add(1)
+                .ok_or(SheetError::CoordinateOverflow)?,
+            position.column,
+            position
+                .column
+                .checked_add(1)
+                .ok_or(SheetError::CoordinateOverflow)?,
+        )
+    }
+
+    /// Returns whether this region has no logical cells.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.start_row == self.end_row || self.start_column == self.end_column
+    }
+
+    /// Returns whether its public boundaries are ordered correctly.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.start_row <= self.end_row && self.start_column <= self.end_column
+    }
+
+    /// Returns whether `position` belongs to this half-open region.
+    #[must_use]
+    pub const fn contains(self, position: CellPosition) -> bool {
+        position.row >= self.start_row
+            && position.row < self.end_row
+            && position.column >= self.start_column
+            && position.column < self.end_column
+    }
+}
+
+/// The persisted logical shape used to interpret chunk keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkShape {
+    /// Logical rows per chunk.
+    pub rows: u32,
+    /// Logical columns per chunk.
+    pub columns: u32,
+}
+
+impl ChunkShape {
+    /// Creates a non-zero chunk shape.
+    pub const fn new(rows: u32, columns: u32) -> Result<Self, SheetError> {
+        if rows == 0 || columns == 0 {
+            Err(SheetError::InvalidChunkShape { rows, columns })
+        } else {
+            Ok(Self { rows, columns })
+        }
+    }
+
+    /// Converts a global cell coordinate to its chunk key and local position.
+    #[must_use]
+    pub fn address(self, position: CellPosition) -> (ChunkKey, LocalCellPosition) {
+        let rows = u64::from(self.rows);
+        let columns = u64::from(self.columns);
+        (
+            ChunkKey {
+                row_block: position.row / rows,
+                column_block: position.column / columns,
+            },
+            LocalCellPosition {
+                row: u32::try_from(position.row % rows)
+                    .expect("the remainder is strictly smaller than a u32 chunk size"),
+                column: u32::try_from(position.column % columns)
+                    .expect("the remainder is strictly smaller than a u32 chunk size"),
+            },
+        )
+    }
+
+    /// Converts an in-bounds local coordinate back to a global position.
+    pub fn global_position(
+        self,
+        key: ChunkKey,
+        local: LocalCellPosition,
+    ) -> Result<CellPosition, SheetError> {
+        if !self.contains_local(local) {
+            return Err(SheetError::LocalPositionOutOfBounds { local, shape: self });
+        }
+        let row = key
+            .row_block
+            .checked_mul(u64::from(self.rows))
+            .and_then(|start| start.checked_add(u64::from(local.row)))
+            .ok_or(SheetError::CoordinateOverflow)?;
+        let column = key
+            .column_block
+            .checked_mul(u64::from(self.columns))
+            .and_then(|start| start.checked_add(u64::from(local.column)))
+            .ok_or(SheetError::CoordinateOverflow)?;
+        let position = CellPosition::new(row, column);
+        if position.is_valid() {
+            Ok(position)
+        } else {
+            Err(SheetError::CoordinateOverflow)
+        }
+    }
+
+    /// Returns whether a local coordinate belongs to this shape.
+    #[must_use]
+    pub const fn contains_local(self, local: LocalCellPosition) -> bool {
+        local.row < self.rows && local.column < self.columns
+    }
+
+    /// Returns the last valid chunk key on each logical axis.
+    #[must_use]
+    pub fn maximum_key(self) -> ChunkKey {
+        ChunkKey {
+            row_block: (u64::MAX - 1) / u64::from(self.rows),
+            column_block: (u64::MAX - 1) / u64::from(self.columns),
+        }
+    }
+}
+
+impl Default for ChunkShape {
+    fn default() -> Self {
+        Self {
+            rows: DEFAULT_CHUNK_ROWS,
+            columns: DEFAULT_CHUNK_COLUMNS,
+        }
+    }
+}
+
+/// The globally addressed key for one logical chunk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkKey {
+    /// Zero-based row chunk.
+    pub row_block: u64,
+    /// Zero-based column chunk.
+    pub column_block: u64,
+}
+
+impl ChunkKey {
+    /// Creates a chunk key.
+    #[must_use]
+    pub const fn new(row_block: u64, column_block: u64) -> Self {
+        Self {
+            row_block,
+            column_block,
+        }
+    }
+}
+
+/// A cell coordinate relative to the start of one chunk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalCellPosition {
+    /// Zero-based row within the chunk.
+    pub row: u32,
+    /// Zero-based column within the chunk.
+    pub column: u32,
+}
+
+impl LocalCellPosition {
+    /// Creates a local coordinate. Validate it against a [`ChunkShape`] before
+    /// persistence or global address conversion.
+    #[must_use]
+    pub const fn new(row: u32, column: u32) -> Self {
+        Self { row, column }
+    }
+}
+
+/// A decoded sparse chunk containing populated cells only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodedChunk {
+    cells: HashMap<LocalCellPosition, Cell>,
+}
+
+impl DecodedChunk {
+    /// Returns a populated local cell, or `None` for the default empty cell.
+    #[must_use]
+    pub fn cell(&self, local: LocalCellPosition) -> Option<&Cell> {
+        self.cells.get(&local)
+    }
+
+    /// Inserts or replaces one populated cell.
+    pub fn set_cell(&mut self, local: LocalCellPosition, cell: Cell) -> Option<Cell> {
+        self.cells.insert(local, cell)
+    }
+
+    /// Removes one populated cell.
+    pub fn clear_cell(&mut self, local: LocalCellPosition) -> Option<Cell> {
+        self.cells.remove(&local)
+    }
+
+    /// Returns whether the chunk has no populated records.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Returns the number of populated cell records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Iterates populated records in unspecified order.
+    ///
+    /// Persistence adapters should sort these records by local position before
+    /// deterministic serialization.
+    pub fn iter(&self) -> impl Iterator<Item = (&LocalCellPosition, &Cell)> {
+        self.cells.iter()
+    }
+
+    /// Validates all stored local positions against `shape`.
+    pub fn validate_for_shape(&self, shape: ChunkShape) -> Result<(), SheetError> {
+        for local in self.cells.keys().copied() {
+            if !shape.contains_local(local) {
+                return Err(SheetError::LocalPositionOutOfBounds { local, shape });
+            }
+        }
+        Ok(())
+    }
+
+    /// Estimates allocator-backed decoded memory used by this chunk.
+    ///
+    /// This is deliberately an estimate rather than process RSS. It includes
+    /// the chunk value, hash-table capacity, keys, cell enums, and text string
+    /// capacities.
+    #[must_use]
+    pub fn estimated_decoded_bytes(&self) -> usize {
+        let bucket_bytes = size_of::<LocalCellPosition>()
+            .saturating_add(size_of::<Cell>())
+            .saturating_add(1)
+            .saturating_mul(self.cells.capacity());
+        self.cells.values().fold(
+            size_of::<Self>().saturating_add(bucket_bytes),
+            |total, cell| match &cell.value {
+                CellValue::Text(text) => total.saturating_add(text.capacity()),
+                CellValue::Number(_) => total,
+            },
+        )
+    }
+}
+
+/// UI-side directory of chunks known to have persisted or pending data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChunkDirectory {
+    allocated: HashSet<ChunkKey>,
+}
+
+impl ChunkDirectory {
+    /// Creates an empty directory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a directory from keys returned by storage at workbook open.
+    #[must_use]
+    pub fn from_keys(keys: impl IntoIterator<Item = ChunkKey>) -> Self {
+        Self {
+            allocated: keys.into_iter().collect(),
+        }
+    }
+
+    /// Returns whether storage or a pending local write owns `key`.
+    #[must_use]
+    pub fn contains(&self, key: &ChunkKey) -> bool {
+        self.allocated.contains(key)
+    }
+
+    /// Adds an allocated key.
+    pub fn insert(&mut self, key: ChunkKey) -> bool {
+        self.allocated.insert(key)
+    }
+
+    /// Removes a key after the matching empty generation is acknowledged.
+    pub fn remove(&mut self, key: &ChunkKey) -> bool {
+        self.allocated.remove(key)
+    }
+
+    /// Returns the number of allocated chunks.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.allocated.len()
+    }
+
+    /// Returns whether no chunks are allocated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.allocated.is_empty()
+    }
+
+    /// Iterates allocated keys in unspecified order.
+    pub fn iter(&self) -> impl Iterator<Item = &ChunkKey> {
+        self.allocated.iter()
+    }
+}
+
+impl FromIterator<ChunkKey> for ChunkDirectory {
+    fn from_iter<T: IntoIterator<Item = ChunkKey>>(iter: T) -> Self {
+        Self::from_keys(iter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CellRegion, ChunkDirectory, ChunkKey, ChunkShape, DecodedChunk, LocalCellPosition,
+    };
+    use crate::{Cell, CellPosition, CellValue, SheetError};
+
+    #[test]
+    fn address_conversion_crosses_every_chunk_boundary() {
+        let shape = ChunkShape::new(4096, 64).unwrap_or_default();
+        let cases = [
+            (
+                CellPosition::new(0, 0),
+                ChunkKey::new(0, 0),
+                LocalCellPosition::new(0, 0),
+            ),
+            (
+                CellPosition::new(4095, 63),
+                ChunkKey::new(0, 0),
+                LocalCellPosition::new(4095, 63),
+            ),
+            (
+                CellPosition::new(4096, 64),
+                ChunkKey::new(1, 1),
+                LocalCellPosition::new(0, 0),
+            ),
+            (
+                CellPosition::new(8191, 127),
+                ChunkKey::new(1, 1),
+                LocalCellPosition::new(4095, 63),
+            ),
+            (
+                CellPosition::new(5_000_000, 65_537),
+                ChunkKey::new(1220, 1024),
+                LocalCellPosition::new(2880, 1),
+            ),
+            (
+                CellPosition::new(u64::MAX - 1, u64::MAX - 1),
+                shape.maximum_key(),
+                LocalCellPosition::new(4094, 62),
+            ),
+        ];
+
+        for (position, key, local) in cases {
+            assert_eq!(shape.address(position), (key, local));
+            assert_eq!(shape.global_position(key, local), Ok(position));
+        }
+    }
+
+    #[test]
+    fn zero_sized_chunks_and_reversed_regions_are_rejected() {
+        assert!(matches!(
+            ChunkShape::new(0, 64),
+            Err(SheetError::InvalidChunkShape { .. })
+        ));
+        assert!(matches!(
+            CellRegion::new(2, 1, 0, 1),
+            Err(SheetError::InvalidCellRegion)
+        ));
+    }
+
+    #[test]
+    fn sparse_chunks_store_only_populated_cells() {
+        let mut chunk = DecodedChunk::default();
+        let first = LocalCellPosition::new(0, 0);
+        let second = LocalCellPosition::new(4095, 63);
+        let _ = chunk.set_cell(first, Cell::new(CellValue::Text("A1".to_owned())));
+        let _ = chunk.set_cell(second, Cell::new(CellValue::Number(2.0)));
+
+        assert_eq!(chunk.len(), 2);
+        assert!(chunk.estimated_decoded_bytes() >= std::mem::size_of::<DecodedChunk>());
+        assert!(chunk.clear_cell(first).is_some());
+        assert!(chunk.clear_cell(second).is_some());
+        assert!(chunk.is_empty());
+    }
+
+    #[test]
+    fn directory_is_sparse() {
+        let keys = [ChunkKey::new(0, 0), ChunkKey::new(1_220, 0)];
+        let directory = ChunkDirectory::from_keys(keys);
+        assert_eq!(directory.len(), 2);
+        assert!(!directory.contains(&ChunkKey::new(500, 0)));
+    }
+}

@@ -7,11 +7,24 @@
 #![forbid(unsafe_code)]
 
 mod cell;
+mod chunk;
 mod dimensions;
+mod error;
 mod sheet;
+mod virtual_sheet;
 
-pub use cell::{Cell, CellPosition, CellValue};
-pub use dimensions::{
-    DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, DimensionAxis, MAX_COLUMNS, MAX_ROWS, SheetError,
+pub use cell::{Cell, CellPosition, CellValue, ColumnIndex, RowIndex};
+pub use chunk::{
+    CellRegion, ChunkDirectory, ChunkKey, ChunkShape, DEFAULT_CHUNK_COLUMNS, DEFAULT_CHUNK_ROWS,
+    DecodedChunk, LocalCellPosition,
 };
+pub use dimensions::{
+    AxisDimensions, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, DimensionAxis, SheetDimensions,
+};
+pub use error::SheetError;
 pub use sheet::{Sheet, SheetView};
+pub use virtual_sheet::{
+    CacheConfig, CellAvailability, ChunkCacheStats, ChunkWriteSnapshot, FlushId, LoadPlan,
+    LoadedChunk, MutationOutcome, PrepareRegionStats, RequestId, VirtualSheet,
+    WorkbookMetadataSnapshot, WritebackPlan,
+};
