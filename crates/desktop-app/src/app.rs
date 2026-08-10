@@ -4,12 +4,7 @@ use spreadsheet_core::{
     CacheConfig, CellAvailability, CellPosition, CellRegion, SheetError, SheetView, VirtualSheet,
 };
 use spreadsheet_renderer::{
-    EditorRenderState, RenderError, SpreadsheetRenderer, Viewport,
-    geometry::{
-        ResizeHandle, ViewportOrigin, VisibleLayout, ensure_cell_visible, grid_body_rect,
-        hit_test_cell, hit_test_resize_handle, normalize_viewport_origin, pan_viewport,
-        visible_cell_rect, visible_layout,
-    },
+    EditorRenderState, FrameOutcome, RenderError, RendererController, ResizeHandle,
 };
 use spreadsheet_storage::{
     FlushId, LoadedChunk, NativeStorage, NativeWorkerHandle, OpenedWorkbook, RequestId,
@@ -141,9 +136,7 @@ struct AppState {
     planned_region: Option<CellRegion>,
     interaction_token: u64,
     pending_interaction: Option<PendingInteractionState>,
-    renderer: SpreadsheetRenderer,
-    viewport: Viewport,
-    layout: VisibleLayout,
+    rendering: RendererController,
     cursor: CursorPosition,
     modifiers: ModifiersState,
     editor: EditorState,
@@ -161,8 +154,8 @@ impl AppState {
         window: Arc<Window>,
         event_proxy: EventLoopProxy<AppEvent>,
     ) -> Result<Self, AppInitError> {
-        let renderer = SpreadsheetRenderer::new(window.clone()).await?;
         let sheet = VirtualSheet::opening(CacheConfig::default());
+        let rendering = RendererController::new(window.clone(), &sheet).await?;
         let completion_proxy = event_proxy.clone();
         let (storage, worker) = spawn_native_worker_for_path(workbook_path(), move |event| {
             if completion_proxy
@@ -173,10 +166,6 @@ impl AppState {
             }
         })?;
 
-        let size = window.inner_size();
-        let scale_factor = usable_scale_factor(window.scale_factor());
-        let viewport = viewport_for_size(size, scale_factor);
-        let layout = visible_layout(&sheet, &viewport);
         let window_focused = window.has_focus();
 
         let state = Self {
@@ -189,9 +178,7 @@ impl AppState {
             planned_region: None,
             interaction_token: 0,
             pending_interaction: None,
-            renderer,
-            viewport,
-            layout,
+            rendering,
             cursor: CursorPosition::default(),
             modifiers: ModifiersState::default(),
             editor: EditorState::new(),
@@ -249,7 +236,7 @@ impl AppState {
         if is_new && let Err(error) = populate_demonstration_data(&mut self.sheet) {
             tracing::error!(%error, "failed to initialize demonstration cells");
         }
-        self.refresh_layout();
+        let _ = self.rendering.sheet_geometry_changed(&self.sheet);
         self.resume_pending_interaction();
         self.schedule_writeback();
         self.window.request_redraw();
@@ -380,13 +367,9 @@ impl AppState {
         // before a window or DPI change can mix coordinate spaces.
         self.resize_drag = None;
         self.click_tracker.reset();
-        let scale_factor = usable_scale_factor(scale_factor);
-        self.renderer.resize(size.width, size.height);
-        self.viewport.width = (f64::from(size.width) / scale_factor) as f32;
-        self.viewport.height = (f64::from(size.height) / scale_factor) as f32;
-        self.viewport.scale_factor = scale_factor;
-        let _ = normalize_viewport_origin(&self.sheet, &mut self.viewport);
-        self.refresh_layout();
+        let _ = self
+            .rendering
+            .resize(&self.sheet, size.width, size.height, scale_factor);
         self.update_ime_cursor_area();
         self.update_pointer_cursor();
         self.window.request_redraw();
@@ -416,9 +399,7 @@ impl AppState {
             return;
         }
         let (logical_x, logical_y) = self.logical_cursor_position();
-        if let Some(handle) =
-            hit_test_resize_handle(&self.layout, logical_x, logical_y, &self.viewport)
-        {
+        if let Some(handle) = self.rendering.hit_test_resize_handle(logical_x, logical_y) {
             let _ = self.commit_editor(false);
             self.caret_blink.stop();
             self.click_tracker.reset();
@@ -432,8 +413,7 @@ impl AppState {
             return;
         }
 
-        let Some(position) = hit_test_cell(&self.layout, logical_x, logical_y, &self.viewport)
-        else {
+        let Some(position) = self.rendering.hit_test_cell(logical_x, logical_y) else {
             self.click_tracker.reset();
             return;
         };
@@ -457,8 +437,6 @@ impl AppState {
 
     fn primary_button_released(&mut self) {
         if self.resize_drag.take().is_some() {
-            let _ = normalize_viewport_origin(&self.sheet, &mut self.viewport);
-            self.refresh_layout();
             self.update_ime_cursor_area();
             self.update_pointer_cursor();
             self.window.request_redraw();
@@ -470,8 +448,6 @@ impl AppState {
         self.click_tracker.reset();
         self.window.set_cursor(CursorIcon::Default);
         if was_resizing {
-            let _ = normalize_viewport_origin(&self.sheet, &mut self.viewport);
-            self.refresh_layout();
             self.update_ime_cursor_area();
             self.window.request_redraw();
         }
@@ -521,8 +497,7 @@ impl AppState {
 
         match changed {
             Ok(_) => {
-                let _ = normalize_viewport_origin(&self.sheet, &mut self.viewport);
-                self.refresh_layout();
+                let _ = self.rendering.sheet_geometry_changed(&self.sheet);
                 self.update_ime_cursor_area();
                 self.window.request_redraw();
             }
@@ -535,7 +510,7 @@ impl AppState {
     fn update_pointer_cursor(&self) {
         let handle = self.resize_drag.map(ResizeDrag::handle).or_else(|| {
             let (logical_x, logical_y) = self.logical_cursor_position();
-            hit_test_resize_handle(&self.layout, logical_x, logical_y, &self.viewport)
+            self.rendering.hit_test_resize_handle(logical_x, logical_y)
         });
         let icon = match handle {
             Some(ResizeHandle::Row(_)) => CursorIcon::RowResize,
@@ -546,10 +521,8 @@ impl AppState {
     }
 
     fn logical_cursor_position(&self) -> (f32, f32) {
-        (
-            (self.cursor.physical_x / self.viewport.scale_factor) as f32,
-            (self.cursor.physical_y / self.viewport.scale_factor) as f32,
-        )
+        self.rendering
+            .physical_to_logical(self.cursor.physical_x, self.cursor.physical_y)
     }
 
     fn scroll(&mut self, delta: winit::event::MouseScrollDelta) {
@@ -560,16 +533,12 @@ impl AppState {
         let delta = logical_scroll_delta(
             delta,
             self.modifiers.shift_key(),
-            self.viewport.scale_factor,
+            self.rendering.scale_factor(),
             WHEEL_LINE_PIXELS,
         );
-        let _ = pan_viewport(
-            &self.sheet,
-            &mut self.viewport,
-            -f64::from(delta.x),
-            -f64::from(delta.y),
-        );
-        self.refresh_layout();
+        let _ = self
+            .rendering
+            .pan_by(&self.sheet, -f64::from(delta.x), -f64::from(delta.y));
         self.update_ime_cursor_area();
         self.update_pointer_cursor();
         self.window.request_redraw();
@@ -664,8 +633,7 @@ impl AppState {
         if let Err(error) = restored {
             tracing::warn!(%error, "failed to restore a canceled pointer resize");
         }
-        let _ = normalize_viewport_origin(&self.sheet, &mut self.viewport);
-        self.refresh_layout();
+        let _ = self.rendering.sheet_geometry_changed(&self.sheet);
         self.update_ime_cursor_area();
         self.update_pointer_cursor();
         self.window.request_redraw();
@@ -925,13 +893,12 @@ impl AppState {
     }
 
     fn redraw(&mut self, _event_loop: &ActiveEventLoop) {
-        self.refresh_layout();
-        if self.planned_region != Some(self.layout.region) {
+        let metrics = self.rendering.prepare_frame(&self.sheet);
+        if self.planned_region != Some(metrics.region) {
             self.view_epoch = self.view_epoch.saturating_add(1);
-            self.planned_region = Some(self.layout.region);
+            self.planned_region = Some(metrics.region);
         }
-        let (prepare_stats, load_plan) =
-            self.sheet.plan_region(self.layout.region, self.view_epoch);
+        let (prepare_stats, load_plan) = self.sheet.plan_region(metrics.region, self.view_epoch);
         let cache_stats = self.sheet.cache_stats();
         tracing::trace!(
             view_epoch = self.view_epoch,
@@ -940,8 +907,8 @@ impl AppState {
             confirmed_empty_chunks = prepare_stats.confirmed_empty_chunks,
             requested_chunks = prepare_stats.requested_chunks,
             ready = prepare_stats.ready,
-            layout_rows = self.layout.rows.len(),
-            layout_columns = self.layout.columns.len(),
+            layout_rows = metrics.rows,
+            layout_columns = metrics.columns,
             cache_hits = cache_stats.hits,
             cache_misses = cache_stats.misses,
             cache_evictions = cache_stats.evictions,
@@ -998,22 +965,9 @@ impl AppState {
             )
         });
 
-        match self.renderer.render(
-            &self.sheet,
-            &self.viewport,
-            &self.layout,
-            editor_render_state,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.is_out_of_memory() => {
-                tracing::error!(%error, "unrecoverable renderer failure");
-                self.begin_close();
-            }
-            Err(RenderError::SurfaceOccluded) => {}
-            Err(error) if error.is_recoverable() => {
-                tracing::warn!(%error, "recovering from a temporary surface state");
-                self.window.request_redraw();
-            }
+        match self.rendering.draw(&self.sheet, editor_render_state) {
+            Ok(FrameOutcome::Complete) => {}
+            Ok(FrameOutcome::Retry) => self.window.request_redraw(),
             Err(error) => {
                 tracing::error!(%error, "unrecoverable renderer failure");
                 self.begin_close();
@@ -1026,8 +980,7 @@ impl AppState {
             || self.editor.caret_byte_index().is_none()
             || !self.window_focused
             || self.window_occluded
-            || self.viewport.width <= 0.0
-            || self.viewport.height <= 0.0
+            || !self.rendering.is_drawable()
         {
             self.caret_blink.stop();
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -1049,9 +1002,9 @@ impl AppState {
     }
 
     fn update_ime_cursor_area(&self) {
-        let body = grid_body_rect(&self.viewport);
+        let body = self.rendering.grid_body_rect();
         let active = self.sheet.active_cell();
-        if let Some(rect) = visible_cell_rect(&self.layout, active, &self.viewport) {
+        if let Some(rect) = self.rendering.visible_cell_rect(active) {
             self.window.set_ime_cursor_area(
                 LogicalPosition::new(f64::from(rect.x), f64::from(rect.y)),
                 LogicalSize::new(
@@ -1069,13 +1022,7 @@ impl AppState {
 
     fn ensure_active_cell_visible(&mut self) {
         let active = self.sheet.active_cell();
-        if ensure_cell_visible(&self.sheet, &mut self.viewport, &self.layout, active) {
-            self.refresh_layout();
-        }
-    }
-
-    fn refresh_layout(&mut self) {
-        self.layout = visible_layout(&self.sheet, &self.viewport);
+        let _ = self.rendering.ensure_cell_visible(&self.sheet, active);
     }
 
     fn shortcut_modifier_held(&self) -> bool {
@@ -1259,27 +1206,10 @@ fn populate_demonstration_data(sheet: &mut VirtualSheet) -> Result<(), SheetErro
     Ok(())
 }
 
-fn viewport_for_size(size: PhysicalSize<u32>, scale_factor: f64) -> Viewport {
-    Viewport {
-        origin: ViewportOrigin::default(),
-        width: (f64::from(size.width) / scale_factor) as f32,
-        height: (f64::from(size.height) / scale_factor) as f32,
-        scale_factor,
-    }
-}
-
 fn workbook_path() -> PathBuf {
     std::env::var_os(WORKBOOK_PATH_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKBOOK_FILE))
-}
-
-fn usable_scale_factor(scale_factor: f64) -> f64 {
-    if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    }
 }
 
 fn blocks_printable_text(modifiers: ModifiersState) -> bool {

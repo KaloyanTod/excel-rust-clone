@@ -9,11 +9,11 @@ scrolling, selection, keyboard navigation, and basic cell editing.
 - `spreadsheet-core` owns rendering-independent spreadsheet state. Cells and custom dimensions are
   sparse, active-cell movement is bounded, and committed input is parsed as a number only when the
   complete string is a valid `f64`.
-- `spreadsheet-renderer` owns `wgpu` pipelines, reusable GPU buffers, glyphon text resources, and
-  pure viewport geometry. It reads sheets only through the object-safe `SheetView` trait and never
-  owns the model.
-- `desktop-app` owns the window, sheet, renderer, viewport, cursor, and editor state. It translates
-  current `winit` mouse, logical-key, and IME events into spreadsheet interactions.
+- `spreadsheet-renderer` exposes a controller that owns GPU state, viewport state, prepared visible
+  layout, hit testing, and frame retry classification. It reads sheets only through the object-safe
+  `SheetView` trait and never owns the model.
+- `desktop-app` owns the window and sheet and translates current `winit` mouse, logical-key, and IME
+  events into controller and model operations.
 
 Dependencies flow in one direction:
 
@@ -23,6 +23,9 @@ spreadsheet-core <- spreadsheet-renderer <- desktop-app
 
 The workspace uses Rust edition 2024 and Cargo resolver 3. The graphics stack uses one compatible
 `wgpu` 30 dependency shared with glyphon.
+
+See [Renderer controller API](docs/renderer-controller.md) for lifecycle examples and extension
+guidance.
 
 ## Build and run
 

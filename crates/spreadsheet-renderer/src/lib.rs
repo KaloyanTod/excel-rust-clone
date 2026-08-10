@@ -1,14 +1,15 @@
 //! GPU rendering and viewport geometry for the spreadsheet application.
 //!
-//! [`SpreadsheetRenderer`] owns GPU resources but never owns the sheet. The
-//! pure [`geometry`] module is shared with the desktop input layer so rendered
-//! cells and mouse hit testing follow exactly the same rules.
-//! [`SpreadsheetRenderer::render`] consumes only a cache-ready [`SheetView`]
-//! and a prepared [`VisibleLayout`]; it never performs or waits for storage,
-//! database, compression, or codec work.
+//! [`RendererController`] owns GPU resources, viewport state, prepared visible
+//! layout, hit testing, and surface retry classification, but never owns the
+//! sheet. The pure [`geometry`] module remains available for stateless library
+//! use. [`RendererController::draw`] consumes only a cache-ready [`SheetView`]
+//! and never performs or waits for storage, database, compression, or codec
+//! work.
 
 #![forbid(unsafe_code)]
 
+mod controller;
 mod error;
 pub mod geometry;
 mod grid;
@@ -26,9 +27,11 @@ use std::{
 use spreadsheet_core::{CellPosition, CellValue, SheetView};
 use winit::window::Window;
 
+pub use controller::{FrameMetrics, FrameOutcome, RendererController};
 pub use error::RenderError;
 pub use geometry::{
-    AxisCellLayout, ColumnLabelError, Viewport, ViewportOrigin, VisibleLayout, column_label,
+    AxisCellLayout, ColumnLabelError, ResizeHandle, Viewport, ViewportOrigin, VisibleLayout,
+    column_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +97,7 @@ impl<'a> EditorRenderState<'a> {
 /// The renderer retains its surface, pipelines, glyph atlas, and reusable GPU
 /// buffers. Each frame contains geometry and text only for the viewport's
 /// visible row and column ranges.
-pub struct SpreadsheetRenderer {
+pub(crate) struct SpreadsheetRenderer {
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     adapter: wgpu::Adapter,
@@ -120,7 +123,7 @@ impl SpreadsheetRenderer {
     ///
     /// Returns [`RenderError`] when no compatible adapter, device, or surface
     /// configuration can be created.
-    pub async fn new(window: Arc<Window>) -> Result<Self, RenderError> {
+    pub(crate) async fn new(window: Arc<Window>) -> Result<Self, RenderError> {
         let size = window.inner_size();
         let instance_descriptor =
             wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone()));
@@ -198,7 +201,7 @@ impl SpreadsheetRenderer {
     /// Reconfigures the surface for a physical-pixel window size.
     ///
     /// A zero-sized window suspends drawing until a later non-zero resize.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub(crate) fn resize(&mut self, width: u32, height: u32) {
         self.surface_active = width > 0 && height > 0;
         if !self.surface_active {
             return;
@@ -220,7 +223,7 @@ impl SpreadsheetRenderer {
     /// Returns recoverable surface-state errors for Lost, Outdated, Timeout,
     /// and Occluded states. Device out-of-memory is reported explicitly so the
     /// application can exit cleanly.
-    pub fn render<'a>(
+    pub(crate) fn render<'a>(
         &mut self,
         sheet: &'a dyn SheetView,
         viewport: &Viewport,

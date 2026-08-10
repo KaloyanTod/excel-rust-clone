@@ -1,17 +1,17 @@
 [package]
 name = "spreadsheet-core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
 
 [dependencies]
-lru.workspace = true
-thiserror.workspace = true
+lru = "0.18.1"
+thiserror = "2.0.19"
 
 [[bench]]
 name = "arc_cow"
 harness = false
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"

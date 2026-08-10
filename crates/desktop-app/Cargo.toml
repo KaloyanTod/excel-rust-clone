@@ -1,19 +1,19 @@
 [package]
 name = "desktop-app"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
 
 [dependencies]
-pollster.workspace = true
-spreadsheet-core.workspace = true
-spreadsheet-renderer.workspace = true
-spreadsheet-storage.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-winit.workspace = true
+pollster = "1.0.1"
+spreadsheet-core = { path = "../spreadsheet-core" }
+spreadsheet-renderer = { path = "../spreadsheet-renderer" }
+spreadsheet-storage = { path = "../spreadsheet-storage" }
+thiserror = "2.0.19"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+winit = "0.30.13"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"

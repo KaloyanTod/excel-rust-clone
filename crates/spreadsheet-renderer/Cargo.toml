@@ -1,22 +1,22 @@
 [package]
 name = "spreadsheet-renderer"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
 
 [dependencies]
-bytemuck.workspace = true
-glyphon.workspace = true
-spreadsheet-core.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-wgpu.workspace = true
-winit.workspace = true
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glyphon = "0.12.0"
+spreadsheet-core = { path = "../spreadsheet-core" }
+thiserror = "2.0.19"
+tracing = "0.1.44"
+wgpu = "30.0.0"
+winit = "0.30.13"
 
 [[bench]]
 name = "visible_layout"
 harness = false
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
