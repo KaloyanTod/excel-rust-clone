@@ -1,87 +1,94 @@
-# Spreadsheet
+# Infinite Streaming Spreadsheet
 
-This repository contains the first complete vertical slice of a native spreadsheet application:
-a sparse sheet model, a custom GPU-rendered virtual grid, and a desktop application with
-scrolling, selection, keyboard navigation, and basic cell editing.
+This workspace is a native, disk-backed spreadsheet with sparse `u64` coordinates, a bounded
+decoded-chunk cache, asynchronous persistence, and a custom WGPU grid embedded in an eframe/egui
+application.
 
-## Workspace
+## Architecture
 
-- `spreadsheet-core` owns rendering-independent spreadsheet state. Cells and custom dimensions are
-  sparse, active-cell movement is bounded, and committed input is parsed as a number only when the
-  complete string is a valid `f64`.
-- `spreadsheet-renderer` exposes a controller that owns GPU state, viewport state, prepared visible
-  layout, hit testing, and frame retry classification. It reads sheets only through the object-safe
-  `SheetView` trait and never owns the model.
-- `desktop-app` owns the window and sheet and translates current `winit` mouse, logical-key, and IME
-  events into controller and model operations.
+- `spreadsheet-core` owns cells, sparse dimensions, chunk addressing, cache policy, streaming
+  plans, dirty state, and stale-completion rules. It has no UI or graphics dependencies.
+- `spreadsheet-renderer` owns logical viewport/zoom geometry and the custom grid/text GPU resources.
+  Its CPU controller builds an owned snapshot of only the visible region; its egui-wgpu callback
+  uploads that snapshot and paints into eframe's render pass.
+- `spreadsheet-storage` owns codecs and the worker-thread redb backend.
+- `desktop-app` owns semantic commands, selection/editing, storage orchestration, view epochs,
+  graceful close, and the eframe/egui application shell.
 
-Dependencies flow in one direction:
+The dependency direction remains rendering-independent at the center:
 
 ```text
 spreadsheet-core <- spreadsheet-renderer <- desktop-app
+       ^                                      |
+       +--------- spreadsheet-storage <------+
 ```
 
-The workspace uses Rust edition 2024 and Cargo resolver 3. The graphics stack uses one compatible
-`wgpu` 30 dependency shared with glyphon.
+Eframe is the only owner of the native window lifecycle, presentation surface, device, queue,
+surface recovery, and presentation. The spreadsheet renderer receives eframe's existing device,
+queue, and target format through `egui_wgpu::RenderState`; it creates no second graphics context.
 
-See [Renderer controller API](docs/renderer-controller.md) for lifecycle examples and extension
-guidance.
+The paint callback consumes an `Arc<PreparedRenderFrame>` containing owned visible vertices and
+resolved strings. It never borrows the sheet and performs no disk, database, codec, or blocking
+work. Storage completions post results to a standard channel and call
+`egui::Context::request_repaint`.
 
 ## Build and run
 
-Install the latest stable Rust toolchain, then run:
+Install the current stable Rust toolchain, then run:
 
 ```bash
-cargo build --workspace
 cargo run -p desktop-app
 ```
 
-Useful validation commands:
+Set `EXCEL_RUST_WORKBOOK` to choose a workbook path. Otherwise `workbook.redb` is used in the
+current directory.
+
+Validation commands:
 
 ```bash
-cargo fmt --all --check
-cargo check --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-targets
 ```
 
 ## Controls
 
-- Click a cell to select it.
-- Drag any vertical cell border or column-header divider to resize that column. Drag any horizontal
-  cell border or row-header divider to resize that row. The resize cursor is available throughout
-  the main grid, and geometry updates continuously during the drag; Escape restores the old size.
-- Double-click a cell or press F2 to edit its existing contents. A blinking in-cell caret marks the
-  insertion point at the end of the value.
-- Use the arrow keys to move the active cell.
-- Scroll vertically with the mouse wheel.
-- Use a native horizontal wheel/trackpad gesture to scroll horizontally, or hold Shift while
-  scrolling vertically.
-- Type printable text to replace the selected cell and begin editing.
-- While editing, Backspace removes the last character and Escape cancels the edit.
-- Press Enter while editing to commit the value and move down one row.
-- Press Enter while not editing to move down one row.
-- An empty committed editor clears the cell.
+- Click a cell to select it; use the arrow keys to navigate from anywhere outside an active text
+  editor. Enter also moves down while the grid has focus.
+- Double-click, press F2, or type printable text to edit with an egui `TextEdit`.
+- Enter commits an in-cell edit and moves down; Escape cancels.
+- The formula bar edits the same application-owned buffer as the in-cell editor.
+- Mouse wheel or touchpad gestures pan the logical viewport; Shift maps vertical scrolling to
+  horizontal movement.
+- Drag the bottom or right scrollbar thumb to pan horizontally or vertically. The virtual tracks
+  rebase after each drag so they can navigate the unbounded sheet without imposing a last row or
+  column.
+- Ctrl/Cmd plus wheel and the View menu change spreadsheet zoom without scaling application chrome.
+- Drag row or column separators to resize model dimensions; Escape restores the size from the
+  beginning of the gesture.
 
-## Virtual rendering
+The grid is not placed in a finite `ScrollArea`. Panning updates a floating logical viewport, so
+positive coordinates remain effectively unbounded without allocating cells or geometry for the
+whole sheet.
 
-The sheet has finite spreadsheet-scale limits of 1,048,576 rows by 16,384 columns, but it does not
-allocate cells or GPU objects for that full area. Empty cells consume no entry in the core
-`HashMap`. Viewport geometry finds distant rows and columns with bounded searches over cumulative
-dimension offsets. Each frame batches rectangles for only the visible range plus one-cell
-overscan, and glyphon prepares only visible headers and populated cell text. GPU pipelines,
-atlases, and buffers are retained; dynamic buffers grow only when a larger viewport requires it.
+## Rendering and streaming invariants
 
-## Current limitations
+1. The core crate imports no eframe, egui, winit, or WGPU APIs.
+2. Eframe exclusively owns the surface and presentation lifecycle.
+3. Layout always matches the current logical rectangle, spreadsheet zoom, and model geometry.
+4. Prepared frames contain visible cells plus bounded overscan, not the workbook.
+5. Callback preparation may shape text and upload buffers; callback paint only binds and draws.
+6. Storage and codecs never run through a rendering callback.
+7. View epochs identify obsolete viewport requests; stale clean data may populate the bounded cache
+   but never replaces newer dirty data.
+8. Idle operation does not request continuous repainting.
+9. No unsafe Rust is used.
 
-This milestone intentionally has one worksheet, plain cell values, fixed visual styling, and a
-minimal append-at-end in-cell editor without caret movement or text selection. Row heights and
-column widths can be changed by dragging their borders in either the grid or headers, but there is
-no automatic fit command or independent per-cell sizing because spreadsheet cells inherit both
-dimensions. It has no Ribbon, menus, formulas, dependency graph, Lua, clipboard support, undo/redo,
-merged cells, file-format support, plugins, networking, databases, or printing.
+See [Renderer controller API](docs/renderer-controller.md) for the CPU/GPU callback lifecycle.
 
-The separation is deliberately narrow rather than speculative: future formula, Lua, and file
-format work can extend or feed the graphics-independent model; future Ribbon commands can invoke
-model operations from the application layer. The renderer can continue consuming `SheetView`
-without knowing how values were calculated, loaded, or commanded.
+## Current scope
+
+The application intentionally has one worksheet, plain cell values, fixed visual styling, and
+minimal chrome. Formulas, formatting persistence, charts, multiple worksheets, import/export,
+undo/redo, and a Ribbon are outside this migration.

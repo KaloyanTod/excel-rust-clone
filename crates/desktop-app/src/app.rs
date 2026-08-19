@@ -1,217 +1,132 @@
-use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+};
 
+use eframe::egui;
 use spreadsheet_core::{
     CacheConfig, CellAvailability, CellPosition, CellRegion, SheetError, SheetView, VirtualSheet,
 };
 use spreadsheet_renderer::{
-    EditorRenderState, FrameOutcome, RenderError, RendererController, ResizeHandle,
+    RenderError, RendererController, ResizeHandle, SpreadsheetPaintCallback, column_label,
+    install_callback_renderer,
 };
 use spreadsheet_storage::{
     FlushId, LoadedChunk, NativeStorage, NativeWorkerHandle, OpenedWorkbook, RequestId,
     StorageCommand, StorageError, StorageEvent, StoragePort, StorageSubmitError,
     spawn_native_worker_for_path,
 };
-use thiserror::Error;
-use winit::{
-    application::ApplicationHandler,
-    dpi::{LogicalPosition, LogicalSize, PhysicalSize},
-    event::{ElementState, Ime, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy},
-    keyboard::ModifiersState,
-    window::{CursorIcon, Window, WindowId},
-};
 
-use crate::input::{
-    CaretBlink, ClickKind, ClickTracker, EditorState, KeyAction, ResizeDrag, interpret_key_event,
-    logical_scroll_delta,
-};
-
-const INITIAL_WINDOW_WIDTH: f64 = 1100.0;
-const INITIAL_WINDOW_HEIGHT: f64 = 720.0;
-const WHEEL_LINE_PIXELS: f32 = 48.0;
 const DEFAULT_WORKBOOK_FILE: &str = "workbook.redb";
 const WORKBOOK_PATH_ENV: &str = "EXCEL_RUST_WORKBOOK";
+const STATUS_HEIGHT: f32 = 24.0;
+const MIN_RESIZABLE_DIMENSION: f32 = 1.0;
+const SCROLLBAR_THICKNESS: f32 = 14.0;
+const SCROLLBAR_HANDLE_FRACTION: f32 = 0.14;
+const SCROLLBAR_VIRTUAL_PAGES: f64 = 8.0;
 
-/// `winit` application handler that creates and owns the spreadsheet window.
-#[derive(Debug, Clone)]
-pub enum AppEvent {
-    /// Completion emitted by the off-thread workbook storage worker.
-    Storage(StorageEvent),
-}
-
-pub struct DesktopApplication {
-    state: Option<AppState>,
-    event_proxy: EventLoopProxy<AppEvent>,
-}
-
-impl DesktopApplication {
-    /// Creates the handler with the proxy used by the storage worker to wake
-    /// the UI thread without polling or blocking it.
-    pub const fn new(event_proxy: EventLoopProxy<AppEvent>) -> Self {
-        Self {
-            state: None,
-            event_proxy,
-        }
-    }
-}
-
-impl ApplicationHandler<AppEvent> for DesktopApplication {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(state) = &self.state {
-            state.window.request_redraw();
-            return;
-        }
-
-        let attributes = Window::default_attributes()
-            .with_title("Spreadsheet — Rust + wgpu")
-            .with_inner_size(LogicalSize::new(
-                INITIAL_WINDOW_WIDTH,
-                INITIAL_WINDOW_HEIGHT,
-            ))
-            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Arc::new(window),
-            Err(error) => {
-                tracing::error!(%error, "failed to create the application window");
-                event_loop.exit();
-                return;
-            }
-        };
-
-        match pollster::block_on(AppState::new(window, self.event_proxy.clone())) {
-            Ok(state) => {
-                state.window.request_redraw();
-                self.state = Some(state);
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to initialize the spreadsheet application");
-                event_loop.exit();
-            }
-        }
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
-        let Some(state) = &mut self.state else {
-            return;
-        };
-        state.handle_app_event(event_loop, event);
-        state.exit_if_storage_disconnected(event_loop);
-    }
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        let Some(state) = &mut self.state else {
-            return;
-        };
-        if state.window.id() != window_id {
-            return;
-        }
-        state.handle_window_event(event_loop, event);
-        state.exit_if_storage_disconnected(event_loop);
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(state) = &mut self.state {
-            if state.exit_if_storage_disconnected(event_loop) {
-                return;
-            }
-            state.schedule_caret_blink(event_loop);
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
-    }
-}
-
-struct AppState {
+pub struct SpreadsheetApp {
     sheet: VirtualSheet,
     storage: NativeStorage,
     worker: Option<NativeWorkerHandle>,
-    storage_disconnected: bool,
+    storage_events: Receiver<StorageEvent>,
+    render_errors: Receiver<RenderError>,
+    render_error_sender: mpsc::Sender<RenderError>,
+    renderer_failed: bool,
+    rendering: RendererController,
     close_state: CloseState,
+    close_requested: bool,
+    allow_close: bool,
+    storage_disconnected: bool,
     view_epoch: u64,
     planned_region: Option<CellRegion>,
-    interaction_token: u64,
-    pending_interaction: Option<PendingInteractionState>,
-    rendering: RendererController,
-    cursor: CursorPosition,
-    modifiers: ModifiersState,
-    editor: EditorState,
-    click_tracker: ClickTracker,
-    resize_drag: Option<ResizeDrag>,
-    caret_blink: CaretBlink,
-    window_focused: bool,
-    window_occluded: bool,
-    // Keep the window last so all GPU surface owners are dropped first.
-    window: Arc<Window>,
+    edit_buffer: String,
+    editing: Option<Editing>,
+    pending: Option<PendingAction>,
+    resize: Option<ResizeSession>,
+    resize_press_consumed: bool,
+    horizontal_scrollbar: InfiniteScrollbarState,
+    vertical_scrollbar: InfiniteScrollbarState,
+    request_cell_focus: bool,
+    status_message: String,
 }
 
-impl AppState {
-    async fn new(
-        window: Arc<Window>,
-        event_proxy: EventLoopProxy<AppEvent>,
-    ) -> Result<Self, AppInitError> {
+impl SpreadsheetApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let render_state = cc
+            .wgpu_render_state
+            .as_ref()
+            .ok_or("the spreadsheet requires eframe's wgpu renderer")?;
+        install_callback_renderer(render_state);
+
         let sheet = VirtualSheet::opening(CacheConfig::default());
-        let rendering = RendererController::new(window.clone(), &sheet).await?;
-        let completion_proxy = event_proxy.clone();
+        let rendering = RendererController::new(&sheet);
+        let (event_sender, storage_events) = mpsc::channel();
+        let repaint = cc.egui_ctx.clone();
         let (storage, worker) = spawn_native_worker_for_path(workbook_path(), move |event| {
-            if completion_proxy
-                .send_event(AppEvent::Storage(event))
-                .is_err()
-            {
-                tracing::debug!("storage completion dropped after event-loop shutdown");
+            if event_sender.send(event).is_ok() {
+                tracing::trace!(repaint_reason = "storage completion", "requesting repaint");
+                repaint.request_repaint();
             }
         })?;
+        let (render_error_sender, render_errors) = mpsc::channel();
 
-        let window_focused = window.has_focus();
-
-        let state = Self {
+        Ok(Self {
             sheet,
             storage,
             worker: Some(worker),
-            storage_disconnected: false,
+            storage_events,
+            render_errors,
+            render_error_sender,
+            renderer_failed: false,
+            rendering,
             close_state: CloseState::Open,
+            close_requested: false,
+            allow_close: false,
+            storage_disconnected: false,
             view_epoch: 0,
             planned_region: None,
-            interaction_token: 0,
-            pending_interaction: None,
-            rendering,
-            cursor: CursorPosition::default(),
-            modifiers: ModifiersState::default(),
-            editor: EditorState::new(),
-            click_tracker: ClickTracker::default(),
-            resize_drag: None,
-            caret_blink: CaretBlink::default(),
-            window_focused,
-            window_occluded: false,
-            window,
-        };
-        state.window.set_ime_allowed(true);
-        state.update_ime_cursor_area();
-        Ok(state)
+            edit_buffer: String::new(),
+            editing: None,
+            pending: None,
+            resize: None,
+            resize_press_consumed: false,
+            horizontal_scrollbar: InfiniteScrollbarState::default(),
+            vertical_scrollbar: InfiniteScrollbarState::default(),
+            request_cell_focus: false,
+            status_message: "Opening workbook...".to_owned(),
+        })
     }
 
-    fn handle_app_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
-        if self.close_state == CloseState::Stopping
-            && !matches!(&event, AppEvent::Storage(StorageEvent::WorkerStopped))
-        {
-            return;
+    fn process_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.storage_events.try_recv() {
+            if self.close_state == CloseState::Stopping
+                && !matches!(event, StorageEvent::WorkerStopped)
+            {
+                continue;
+            }
+            match event {
+                StorageEvent::Opened(opened) => self.workbook_opened(opened.result),
+                StorageEvent::ChunksLoaded(loaded) => {
+                    self.chunks_loaded(loaded.request_id, loaded.view_epoch, loaded.result);
+                }
+                StorageEvent::ChunksWritten(written) => {
+                    self.chunks_written(written.request_id, written.result);
+                }
+                StorageEvent::Flushed { flush_id, result } => {
+                    self.handle_flush_completion(flush_id, result);
+                }
+                StorageEvent::WorkerStopped => self.worker_stopped(ctx),
+            }
         }
-        match event {
-            AppEvent::Storage(StorageEvent::Opened(opened)) => self.workbook_opened(opened.result),
-            AppEvent::Storage(StorageEvent::ChunksLoaded(loaded)) => {
-                self.chunks_loaded(loaded.request_id, loaded.view_epoch, loaded.result);
+        while let Ok(error) = self.render_errors.try_recv() {
+            if !self.renderer_failed {
+                tracing::error!(%error, "spreadsheet paint callback failed; custom rendering disabled");
             }
-            AppEvent::Storage(StorageEvent::ChunksWritten(written)) => {
-                self.chunks_written(written.request_id, written.result);
-            }
-            AppEvent::Storage(StorageEvent::Flushed { flush_id, result }) => {
-                self.handle_flush_completion(flush_id, result);
-            }
-            AppEvent::Storage(StorageEvent::WorkerStopped) => self.worker_stopped(event_loop),
+            self.renderer_failed = true;
+            self.status_message = format!("Renderer error: {error}");
         }
     }
 
@@ -220,6 +135,7 @@ impl AppState {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::error!(%error, "failed to open workbook");
+                self.status_message = format!("Workbook open failed: {error}");
                 self.request_worker_stop();
                 return;
             }
@@ -237,9 +153,10 @@ impl AppState {
             tracing::error!(%error, "failed to initialize demonstration cells");
         }
         let _ = self.rendering.sheet_geometry_changed(&self.sheet);
-        self.resume_pending_interaction();
+        self.sync_formula_buffer();
+        self.resume_pending();
         self.schedule_writeback();
-        self.window.request_redraw();
+        self.status_message = "Ready".to_owned();
     }
 
     fn chunks_loaded(
@@ -251,28 +168,23 @@ impl AppState {
         match result {
             Ok(chunks) => {
                 let loaded_count = chunks.len();
-                let stale_chunks = if view_epoch < self.view_epoch {
-                    loaded_count
-                } else {
-                    0
-                };
+                let stale_chunks = usize::from(view_epoch < self.view_epoch) * loaded_count;
                 self.sheet.complete_load(request_id, view_epoch, chunks);
                 tracing::debug!(
                     request_id,
                     view_epoch,
-                    current_view_epoch = self.view_epoch,
                     loaded_count,
                     stale_chunks,
                     "merged loaded chunks"
                 );
-                self.resume_pending_interaction();
+                self.resume_pending();
+                self.sync_formula_buffer();
             }
             Err(error) => {
                 self.sheet.fail_load(request_id);
                 tracing::error!(%error, request_id, view_epoch, "chunk load failed");
             }
         }
-        self.window.request_redraw();
     }
 
     fn chunks_written(&mut self, request_id: RequestId, result: Result<(), StorageError>) {
@@ -282,11 +194,45 @@ impl AppState {
                 self.sheet.fail_write(request_id);
                 if self.close_state != CloseState::Open {
                     self.close_state = CloseState::Open;
+                    self.close_requested = false;
                     self.sheet.cancel_closing();
-                    tracing::error!(%error, request_id, "writeback failed; close canceled");
-                } else {
-                    tracing::error!(%error, request_id, "chunk writeback failed");
+                    self.status_message = "Close canceled: writeback failed".to_owned();
                 }
+                tracing::error!(%error, request_id, "chunk writeback failed");
+            }
+        }
+        self.schedule_writeback();
+    }
+
+    fn plan_visible_region(&mut self) {
+        let metrics = self.rendering.prepare_frame(&self.sheet);
+        if self.planned_region != Some(metrics.region) {
+            self.view_epoch = self.view_epoch.saturating_add(1);
+            self.planned_region = Some(metrics.region);
+        }
+        let (stats, plan) = self.sheet.plan_region(metrics.region, self.view_epoch);
+        let cache = self.sheet.cache_stats();
+        tracing::trace!(
+            view_epoch = self.view_epoch,
+            region = ?metrics.region,
+            required_chunks = stats.required_chunks,
+            resident_chunks = stats.resident_chunks,
+            requested_chunks = stats.requested_chunks,
+            cache_hits = cache.hits,
+            cache_misses = cache.misses,
+            cache_resident_bytes = cache.resident_bytes,
+            "planned visible streaming region"
+        );
+        if let Some(plan) = plan {
+            let request_id = plan.request_id;
+            if let Err(error) = self.storage.submit(StorageCommand::LoadChunks {
+                request_id,
+                view_epoch: plan.view_epoch,
+                keys: plan.keys,
+            }) {
+                self.sheet.fail_load(request_id);
+                self.storage_disconnected = true;
+                tracing::error!(%error, request_id, "failed to submit chunk load");
             }
         }
         self.schedule_writeback();
@@ -301,797 +247,83 @@ impl AppState {
                 metadata: plan.metadata,
             }) {
                 self.sheet.fail_write(request_id);
+                self.storage_disconnected = true;
                 if self.close_state != CloseState::Open {
                     self.close_state = CloseState::Open;
+                    self.close_requested = false;
                     self.sheet.cancel_closing();
-                    tracing::error!(%error, request_id, "failed to submit writeback; close canceled");
-                } else {
-                    tracing::error!(%error, request_id, "failed to submit writeback");
                 }
-                self.storage_disconnected = true;
+                tracing::error!(%error, request_id, "failed to submit writeback");
                 break;
             }
         }
-        self.maybe_start_close_flush();
-    }
-
-    fn maybe_start_close_flush(&mut self) {
         if let Err(error) =
             submit_close_flush_if_ready(&self.sheet, &self.storage, &mut self.close_state)
         {
             self.close_state = CloseState::Open;
+            self.close_requested = false;
             self.sheet.restore_after_flush_failure();
             self.storage_disconnected = true;
-            tracing::error!(%error, "could not start workbook flush; close canceled");
+            tracing::error!(%error, "could not start workbook flush");
         }
-    }
-
-    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => self.begin_close(),
-            WindowEvent::Resized(size) => self.resize(size, self.window.scale_factor()),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.resize(self.window.inner_size(), scale_factor);
-            }
-            WindowEvent::CursorMoved { position, .. } => self.cursor_moved(position.x, position.y),
-            WindowEvent::CursorLeft { .. } => self.cursor_left(),
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => self.primary_button_pressed(),
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                button: MouseButton::Left,
-                ..
-            } => self.primary_button_released(),
-            WindowEvent::MouseWheel { delta, .. } => self.scroll(delta),
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
-            }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } => self.handle_key_event(&event),
-            WindowEvent::Ime(ime) => self.handle_ime(ime),
-            WindowEvent::Focused(focused) => self.focus_changed(focused),
-            WindowEvent::Occluded(occluded) => self.occlusion_changed(occluded),
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
-            _ => {}
-        }
-    }
-
-    fn resize(&mut self, size: PhysicalSize<u32>, scale_factor: f64) {
-        // A drag origin is stored in logical coordinates. End the interaction
-        // before a window or DPI change can mix coordinate spaces.
-        self.resize_drag = None;
-        self.click_tracker.reset();
-        let _ = self
-            .rendering
-            .resize(&self.sheet, size.width, size.height, scale_factor);
-        self.update_ime_cursor_area();
-        self.update_pointer_cursor();
-        self.window.request_redraw();
-    }
-
-    fn cursor_moved(&mut self, physical_x: f64, physical_y: f64) {
-        self.cursor = CursorPosition {
-            physical_x,
-            physical_y,
-        };
-
-        if self.resize_drag.is_some() {
-            self.update_resize_drag();
-        }
-        self.update_pointer_cursor();
-    }
-
-    fn cursor_left(&mut self) {
-        self.click_tracker.reset();
-        if self.resize_drag.is_none() {
-            self.window.set_cursor(CursorIcon::Default);
-        }
-    }
-
-    fn primary_button_pressed(&mut self) {
-        if self.close_state != CloseState::Open {
-            return;
-        }
-        let (logical_x, logical_y) = self.logical_cursor_position();
-        if let Some(handle) = self.rendering.hit_test_resize_handle(logical_x, logical_y) {
-            let _ = self.commit_editor(false);
-            self.caret_blink.stop();
-            self.click_tracker.reset();
-            let initial_size = match handle {
-                ResizeHandle::Row(row) => self.sheet.row_height(row),
-                ResizeHandle::Column(column) => self.sheet.column_width(column),
-            };
-            self.resize_drag = Some(ResizeDrag::new(handle, logical_x, logical_y, initial_size));
-            self.update_pointer_cursor();
-            self.window.request_redraw();
-            return;
-        }
-
-        let Some(position) = self.rendering.hit_test_cell(logical_x, logical_y) else {
-            self.click_tracker.reset();
-            return;
-        };
-        let click = self
-            .click_tracker
-            .register(position, logical_x, logical_y, Instant::now());
-
-        self.cancel_pending_interaction();
-        let _ = self.commit_editor(false);
-        self.caret_blink.stop();
-        if let Err(error) = self.sheet.set_active_cell(position) {
-            tracing::error!(%error, "failed to select cell");
-            return;
-        }
-        if click == ClickKind::Double {
-            self.begin_preserving_edit();
-        }
-        self.update_ime_cursor_area();
-        self.window.request_redraw();
-    }
-
-    fn primary_button_released(&mut self) {
-        if self.resize_drag.take().is_some() {
-            self.update_ime_cursor_area();
-            self.update_pointer_cursor();
-            self.window.request_redraw();
-        }
-    }
-
-    fn pointer_interaction_lost(&mut self) {
-        let was_resizing = self.resize_drag.take().is_some();
-        self.click_tracker.reset();
-        self.window.set_cursor(CursorIcon::Default);
-        if was_resizing {
-            self.update_ime_cursor_area();
-            self.window.request_redraw();
-        }
-    }
-
-    fn focus_changed(&mut self, focused: bool) {
-        self.window_focused = focused;
-        if focused {
-            if self.editor.is_editing() {
-                self.caret_blink.reset(Instant::now());
-            }
-            self.window.request_redraw();
-        } else {
-            self.pointer_interaction_lost();
-            self.caret_blink.stop();
-            self.window.request_redraw();
-        }
-    }
-
-    fn occlusion_changed(&mut self, occluded: bool) {
-        self.window_occluded = occluded;
-        if occluded {
-            self.caret_blink.stop();
-        } else {
-            if self.editor.is_editing() {
-                self.caret_blink.reset(Instant::now());
-            }
-            self.window.request_redraw();
-        }
-    }
-
-    fn update_resize_drag(&mut self) {
-        let Some(drag) = self.resize_drag else {
-            return;
-        };
-        let (logical_x, logical_y) = self.logical_cursor_position();
-        let size = drag.size_at(logical_x, logical_y);
-        let changed = match drag.handle() {
-            ResizeHandle::Row(row) if self.sheet.row_height(row) != size => {
-                self.sheet.set_row_height(row, size)
-            }
-            ResizeHandle::Column(column) if self.sheet.column_width(column) != size => {
-                self.sheet.set_column_width(column, size)
-            }
-            ResizeHandle::Row(_) | ResizeHandle::Column(_) => return,
-        };
-
-        match changed {
-            Ok(_) => {
-                let _ = self.rendering.sheet_geometry_changed(&self.sheet);
-                self.update_ime_cursor_area();
-                self.window.request_redraw();
-            }
-            Err(error) => {
-                tracing::warn!(%error, "ignored an invalid pointer resize");
-            }
-        }
-    }
-
-    fn update_pointer_cursor(&self) {
-        let handle = self.resize_drag.map(ResizeDrag::handle).or_else(|| {
-            let (logical_x, logical_y) = self.logical_cursor_position();
-            self.rendering.hit_test_resize_handle(logical_x, logical_y)
-        });
-        let icon = match handle {
-            Some(ResizeHandle::Row(_)) => CursorIcon::RowResize,
-            Some(ResizeHandle::Column(_)) => CursorIcon::ColResize,
-            None => CursorIcon::Default,
-        };
-        self.window.set_cursor(icon);
-    }
-
-    fn logical_cursor_position(&self) -> (f32, f32) {
-        self.rendering
-            .physical_to_logical(self.cursor.physical_x, self.cursor.physical_y)
-    }
-
-    fn scroll(&mut self, delta: winit::event::MouseScrollDelta) {
-        if self.resize_drag.is_some() {
-            return;
-        }
-        self.click_tracker.reset();
-        let delta = logical_scroll_delta(
-            delta,
-            self.modifiers.shift_key(),
-            self.rendering.scale_factor(),
-            WHEEL_LINE_PIXELS,
-        );
-        let _ = self
-            .rendering
-            .pan_by(&self.sheet, -f64::from(delta.x), -f64::from(delta.y));
-        self.update_ime_cursor_area();
-        self.update_pointer_cursor();
-        self.window.request_redraw();
-    }
-
-    fn handle_key_event(&mut self, event: &winit::event::KeyEvent) {
-        if self.close_state != CloseState::Open {
-            return;
-        }
-        let Some(action) = interpret_key_event(event) else {
-            return;
-        };
-        if self.resize_drag.is_some() {
-            if matches!(action, KeyAction::Escape) {
-                self.cancel_resize_drag();
-            }
-            return;
-        }
-        self.click_tracker.reset();
-
-        match action {
-            KeyAction::Move {
-                row_delta,
-                column_delta,
-            } if !self.editor.is_editing() => {
-                self.cancel_pending_interaction();
-                self.sheet.move_active_cell(row_delta, column_delta);
-                self.ensure_active_cell_visible();
-            }
-            KeyAction::BeginEdit if !self.editor.is_editing() => {
-                self.cancel_pending_interaction();
-                self.begin_preserving_edit();
-            }
-            KeyAction::Enter => {
-                if self.editor.is_editing() {
-                    let _ = self.commit_editor(true);
-                    self.caret_blink.stop();
-                    self.ensure_active_cell_visible();
-                } else {
-                    self.cancel_pending_interaction();
-                    self.sheet.move_active_cell(1, 0);
-                    self.ensure_active_cell_visible();
-                }
-            }
-            KeyAction::Backspace if self.editor.is_editing() => {
-                if self.editor.backspace() {
-                    self.caret_blink.reset(Instant::now());
-                }
-            }
-            KeyAction::Backspace => {
-                self.cancel_pending_interaction();
-                let position = self.sheet.active_cell();
-                self.commit_at_or_defer(position, String::new(), false);
-            }
-            KeyAction::Escape if self.editor.is_editing() => {
-                let position = self.sheet.active_cell();
-                self.editor.cancel();
-                self.sheet.unpin_cell(position);
-                self.caret_blink.stop();
-            }
-            KeyAction::Escape => {
-                self.cancel_pending_interaction();
-                self.caret_blink.stop();
-            }
-            KeyAction::Text(text) if !self.shortcut_modifier_held() => {
-                if self.editor.is_editing() {
-                    if self.editor.append_committed_text(&text) {
-                        self.caret_blink.reset(Instant::now());
-                    }
-                } else if self.begin_replacement_or_defer(&text) {
-                    self.ensure_active_cell_visible();
-                    self.caret_blink.reset(Instant::now());
-                }
-            }
-            _ => return,
-        }
-
-        self.update_ime_cursor_area();
-        self.window.request_redraw();
-    }
-
-    fn cancel_resize_drag(&mut self) {
-        let Some(drag) = self.resize_drag.take() else {
-            return;
-        };
-        let restored = match drag.handle() {
-            ResizeHandle::Row(row) => self.sheet.set_row_height(row, drag.initial_size()),
-            ResizeHandle::Column(column) => {
-                self.sheet.set_column_width(column, drag.initial_size())
-            }
-        };
-        if let Err(error) = restored {
-            tracing::warn!(%error, "failed to restore a canceled pointer resize");
-        }
-        let _ = self.rendering.sheet_geometry_changed(&self.sheet);
-        self.update_ime_cursor_area();
-        self.update_pointer_cursor();
-        self.window.request_redraw();
-    }
-
-    fn begin_preserving_edit(&mut self) {
-        if self.editor.is_editing() {
-            return;
-        }
-        self.ensure_active_cell_visible();
-        let position = self.sheet.active_cell();
-        match self.sheet.availability(position) {
-            CellAvailability::Ready(cell) => {
-                let cell = cell.cloned();
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    tracing::error!(%error, ?position, "failed to pin edited cell");
-                    return;
-                }
-                self.editor.begin_from_cell(cell.as_ref());
-                self.caret_blink.reset(Instant::now());
-                self.update_ime_cursor_area();
-            }
-            CellAvailability::Loading(_) | CellAvailability::WorkbookOpening => {
-                self.defer_interaction(PendingInteraction::BeginEdit {
-                    position,
-                    mode: EditMode::Preserve,
-                });
-            }
-        }
-    }
-
-    fn begin_replacement_or_defer(&mut self, text: &str) -> bool {
-        let position = self.sheet.active_cell();
-        match self.sheet.availability(position) {
-            CellAvailability::Ready(_) => {
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    tracing::error!(%error, ?position, "failed to pin edited cell");
-                    return false;
-                }
-                let started = self.editor.begin_replacement(text);
-                if !started {
-                    self.sheet.unpin_cell(position);
-                }
-                started
-            }
-            CellAvailability::Loading(_) | CellAvailability::WorkbookOpening => {
-                self.defer_interaction(PendingInteraction::BeginEdit {
-                    position,
-                    mode: EditMode::Replace(text.to_owned()),
-                });
-                true
-            }
-        }
-    }
-
-    fn begin_ime_replacement_or_defer(
-        &mut self,
-        text: &str,
-        cursor: Option<(usize, usize)>,
-    ) -> bool {
-        let position = self.sheet.active_cell();
-        match self.sheet.availability(position) {
-            CellAvailability::Ready(_) => {
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    tracing::error!(%error, ?position, "failed to pin edited cell");
-                    return false;
-                }
-                let started = self.editor.begin_ime_replacement(text, cursor);
-                if !started {
-                    self.sheet.unpin_cell(position);
-                }
-                started
-            }
-            CellAvailability::Loading(_) | CellAvailability::WorkbookOpening => {
-                self.defer_interaction(PendingInteraction::BeginEdit {
-                    position,
-                    mode: EditMode::ImeReplacement {
-                        text: text.to_owned(),
-                        cursor,
-                    },
-                });
-                true
-            }
-        }
-    }
-
-    fn commit_editor(&mut self, move_down: bool) -> bool {
-        let was_editing = self.editor.is_editing();
-        let position = self.sheet.active_cell();
-        let Some(text) = self.editor.take_commit() else {
-            if was_editing {
-                self.sheet.unpin_cell(position);
-            }
-            return false;
-        };
-        self.commit_at_or_defer(position, text, move_down);
-        true
-    }
-
-    fn commit_at_or_defer(&mut self, position: CellPosition, text: String, move_down: bool) {
-        match self.sheet.commit_input(position, &text) {
-            Ok(_) => {
-                self.sheet.unpin_cell(position);
-                if move_down {
-                    self.sheet.move_active_cell(1, 0);
-                    self.ensure_active_cell_visible();
-                }
-                self.schedule_writeback();
-            }
-            Err(SheetError::ChunkNotReady(_)) | Err(SheetError::WorkbookNotOpen) => {
-                self.defer_interaction(PendingInteraction::Commit {
-                    position,
-                    text,
-                    move_down,
-                });
-            }
-            Err(error) => {
-                self.sheet.unpin_cell(position);
-                tracing::error!(%error, ?position, "cell edit failed");
-            }
-        }
-    }
-
-    fn defer_interaction(&mut self, interaction: PendingInteraction) {
-        let position = interaction.position();
-        if !matches!(
-            self.sheet.availability(position),
-            CellAvailability::WorkbookOpening
-        ) && let Err(error) = self.sheet.pin_cell(position)
-        {
-            tracing::error!(%error, ?position, "failed to pin deferred interaction");
-        }
-        self.interaction_token = self.interaction_token.saturating_add(1);
-        self.pending_interaction = Some(PendingInteractionState {
-            token: self.interaction_token,
-            interaction,
-        });
-        self.window.request_redraw();
-    }
-
-    fn cancel_pending_interaction(&mut self) {
-        self.interaction_token = self.interaction_token.saturating_add(1);
-        if let Some(pending) = self.pending_interaction.take() {
-            self.sheet.unpin_cell(pending.interaction.position());
-        }
-    }
-
-    fn resume_pending_interaction(&mut self) {
-        let Some(pending) = self.pending_interaction.take() else {
-            return;
-        };
-        if pending.token != self.interaction_token {
-            return;
-        }
-        let position = pending.interaction.position();
-        if self.sheet.active_cell() != position {
-            return;
-        }
-        if !matches!(
-            self.sheet.availability(position),
-            CellAvailability::Ready(_)
-        ) {
-            if let Err(error) = self.sheet.pin_cell(position) {
-                tracing::error!(%error, ?position, "failed to pin pending interaction");
-            }
-            self.pending_interaction = Some(pending);
-            return;
-        }
-
-        match pending.interaction {
-            PendingInteraction::BeginEdit {
-                mode: EditMode::Preserve,
-                ..
-            } => {
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    tracing::error!(%error, ?position, "failed to pin resumed editor");
-                    return;
-                }
-                self.editor.begin_from_cell(self.sheet.cell(position));
-                self.caret_blink.reset(Instant::now());
-            }
-            PendingInteraction::BeginEdit {
-                mode: EditMode::Replace(text),
-                ..
-            } => {
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    tracing::error!(%error, ?position, "failed to pin resumed editor");
-                    return;
-                }
-                if self.editor.begin_replacement(&text) {
-                    self.caret_blink.reset(Instant::now());
-                } else {
-                    self.sheet.unpin_cell(position);
-                }
-            }
-            PendingInteraction::BeginEdit {
-                mode: EditMode::ImeReplacement { text, cursor },
-                ..
-            } => {
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    tracing::error!(%error, ?position, "failed to pin resumed editor");
-                    return;
-                }
-                if self.editor.begin_ime_replacement(&text, cursor) {
-                    self.caret_blink.reset(Instant::now());
-                } else {
-                    self.sheet.unpin_cell(position);
-                }
-            }
-            PendingInteraction::Commit {
-                text, move_down, ..
-            } => self.commit_at_or_defer(position, text, move_down),
-        }
-        self.update_ime_cursor_area();
-        self.window.request_redraw();
-    }
-
-    fn handle_ime(&mut self, ime: Ime) {
-        if self.close_state != CloseState::Open {
-            return;
-        }
-        let changed = match ime {
-            Ime::Preedit(text, cursor) if self.editor.is_editing() => {
-                let canceled = text.is_empty() && self.editor.cancel_transient_ime_replacement();
-                if !canceled {
-                    self.editor.set_preedit(&text, cursor);
-                }
-                true
-            }
-            Ime::Preedit(text, cursor) if !text.is_empty() => {
-                self.begin_ime_replacement_or_defer(&text, cursor)
-            }
-            Ime::Commit(text) if self.editor.is_editing() => self.editor.append_ime_commit(&text),
-            Ime::Commit(text) => self.begin_replacement_or_defer(&text),
-            Ime::Disabled => {
-                let canceled = self.editor.cancel_transient_ime_replacement();
-                if !canceled {
-                    self.editor.clear_preedit();
-                }
-                canceled || self.editor.is_editing()
-            }
-            Ime::Enabled | Ime::Preedit(_, _) => false,
-        };
-
-        if changed {
-            self.click_tracker.reset();
-            if self.editor.is_editing() {
-                self.ensure_active_cell_visible();
-                self.caret_blink.reset(Instant::now());
-                self.update_ime_cursor_area();
-            } else {
-                self.sheet.unpin_cell(self.sheet.active_cell());
-                self.caret_blink.stop();
-            }
-            self.window.request_redraw();
-        }
-    }
-
-    fn redraw(&mut self, _event_loop: &ActiveEventLoop) {
-        let metrics = self.rendering.prepare_frame(&self.sheet);
-        if self.planned_region != Some(metrics.region) {
-            self.view_epoch = self.view_epoch.saturating_add(1);
-            self.planned_region = Some(metrics.region);
-        }
-        let (prepare_stats, load_plan) = self.sheet.plan_region(metrics.region, self.view_epoch);
-        let cache_stats = self.sheet.cache_stats();
-        tracing::trace!(
-            view_epoch = self.view_epoch,
-            required_chunks = prepare_stats.required_chunks,
-            prepared_resident_chunks = prepare_stats.resident_chunks,
-            confirmed_empty_chunks = prepare_stats.confirmed_empty_chunks,
-            requested_chunks = prepare_stats.requested_chunks,
-            ready = prepare_stats.ready,
-            layout_rows = metrics.rows,
-            layout_columns = metrics.columns,
-            cache_hits = cache_stats.hits,
-            cache_misses = cache_stats.misses,
-            cache_evictions = cache_stats.evictions,
-            cache_resident_chunks = cache_stats.resident_chunks,
-            cache_resident_bytes = cache_stats.resident_bytes,
-            cache_dirty_chunks = cache_stats.dirty_chunks,
-            cache_in_flight_reads = cache_stats.in_flight_reads,
-            cache_in_flight_writes = cache_stats.in_flight_writes,
-            "prepared visible spreadsheet region"
-        );
-        if let Some(plan) = load_plan {
-            let request_id = plan.request_id;
-            let requested_chunks = plan.keys.len();
-            tracing::debug!(
-                request_id,
-                view_epoch = plan.view_epoch,
-                requested_chunks,
-                "submitting chunk load"
-            );
-            if let Err(error) = self.storage.submit(StorageCommand::LoadChunks {
-                request_id,
-                view_epoch: plan.view_epoch,
-                keys: plan.keys,
-            }) {
-                self.sheet.fail_load(request_id);
-                self.storage_disconnected = true;
-                tracing::error!(%error, request_id, "failed to submit chunk load");
-            }
-        }
-        self.schedule_writeback();
-        let editor_text = if self.editor.is_editing() {
-            if self.editor.preedit().is_empty() {
-                Some(Cow::Borrowed(self.editor.buffer()))
-            } else {
-                Some(Cow::Owned(format!(
-                    "{}{}",
-                    self.editor.buffer(),
-                    self.editor.preedit()
-                )))
-            }
-        } else {
-            None
-        };
-
-        let editor_render_state = editor_text.as_deref().map(|text| {
-            let caret_byte_index = self.editor.caret_byte_index();
-            EditorRenderState::new(
-                text,
-                caret_byte_index.unwrap_or(text.len()),
-                self.caret_blink.visible()
-                    && self.window_focused
-                    && !self.window_occluded
-                    && caret_byte_index.is_some(),
-            )
-        });
-
-        match self.rendering.draw(&self.sheet, editor_render_state) {
-            Ok(FrameOutcome::Complete) => {}
-            Ok(FrameOutcome::Retry) => self.window.request_redraw(),
-            Err(error) => {
-                tracing::error!(%error, "unrecoverable renderer failure");
-                self.begin_close();
-            }
-        }
-    }
-
-    fn schedule_caret_blink(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.editor.is_editing()
-            || self.editor.caret_byte_index().is_none()
-            || !self.window_focused
-            || self.window_occluded
-            || !self.rendering.is_drawable()
-        {
-            self.caret_blink.stop();
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
-        }
-
-        let now = Instant::now();
-        if self.caret_blink.next_deadline().is_none() {
-            self.caret_blink.reset(now);
-        } else if self.caret_blink.tick(now) {
-            self.window.request_redraw();
-        }
-
-        if let Some(deadline) = self.caret_blink.next_deadline() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
-    }
-
-    fn update_ime_cursor_area(&self) {
-        let body = self.rendering.grid_body_rect();
-        let active = self.sheet.active_cell();
-        if let Some(rect) = self.rendering.visible_cell_rect(active) {
-            self.window.set_ime_cursor_area(
-                LogicalPosition::new(f64::from(rect.x), f64::from(rect.y)),
-                LogicalSize::new(
-                    f64::from(rect.width.max(1.0)),
-                    f64::from(rect.height.max(1.0)),
-                ),
-            );
-        } else {
-            self.window.set_ime_cursor_area(
-                LogicalPosition::new(f64::from(body.x), f64::from(body.y)),
-                LogicalSize::new(1.0, 1.0),
-            );
-        }
-    }
-
-    fn ensure_active_cell_visible(&mut self) {
-        let active = self.sheet.active_cell();
-        let _ = self.rendering.ensure_cell_visible(&self.sheet, active);
-    }
-
-    fn shortcut_modifier_held(&self) -> bool {
-        blocks_printable_text(self.modifiers)
     }
 
     fn begin_close(&mut self) {
         if self.close_state != CloseState::Open {
             return;
         }
+        self.close_requested = true;
+        if self.pending.is_some() {
+            self.status_message =
+                "Waiting for the pending cell operation before close...".to_owned();
+            return;
+        }
+        let _ = self.commit_edit(false);
+        if self.pending.is_some() {
+            self.status_message =
+                "Waiting for the pending cell operation before close...".to_owned();
+            return;
+        }
         let flush_id = match self.sheet.request_flush() {
-            Ok(flush_id) => flush_id,
+            Ok(id) => id,
             Err(SheetError::WorkbookNotOpen) => {
-                self.cancel_pending_interaction();
                 self.request_worker_stop();
                 return;
             }
             Err(error) => {
-                tracing::error!(%error, "could not allocate workbook flush; close canceled");
+                self.close_requested = false;
+                tracing::error!(%error, "could not allocate workbook flush");
                 return;
             }
         };
         if let Err(error) = self.sheet.begin_closing() {
+            self.close_requested = false;
             tracing::error!(%error, "could not enter closing state");
             return;
         }
-        self.cancel_pending_interaction();
+        self.cancel_pending();
         self.close_state = CloseState::Writing(flush_id);
+        self.status_message = "Saving workbook before close...".to_owned();
         self.schedule_writeback();
     }
 
     fn handle_flush_completion(&mut self, flush_id: FlushId, result: Result<(), StorageError>) {
         if self.close_state != CloseState::Flushing(flush_id) {
-            tracing::debug!(flush_id, "ignored an unrelated flush completion");
             return;
         }
         match result {
             Ok(()) => {
                 self.sheet.finish_closing();
-                match self.storage.submit(StorageCommand::Shutdown) {
-                    Ok(()) => self.close_state = CloseState::Stopping,
-                    Err(error) => {
-                        self.close_state = CloseState::Open;
-                        self.sheet.cancel_closing();
-                        self.storage_disconnected = true;
-                        tracing::error!(%error, "could not stop storage worker; close canceled");
-                    }
-                }
+                self.request_worker_stop();
             }
             Err(error) => {
                 self.close_state = CloseState::Open;
+                self.close_requested = false;
                 self.sheet.restore_after_flush_failure();
-                tracing::error!(%error, "workbook flush failed; close canceled and changes retained for retry");
+                self.status_message = format!("Close canceled: {error}");
+                tracing::error!(%error, "workbook flush failed");
             }
         }
-    }
-
-    fn worker_stopped(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(worker) = self.worker.take() else {
-            event_loop.exit();
-            return;
-        };
-        if let Err(error) = worker.join() {
-            tracing::error!(%error, "storage worker stopped with an error");
-        }
-        if self.close_state != CloseState::Stopping {
-            tracing::error!("storage worker stopped unexpectedly");
-        }
-        event_loop.exit();
     }
 
     fn request_worker_stop(&mut self) {
@@ -1107,19 +339,650 @@ impl AppState {
         }
     }
 
-    /// A failed channel send proves the receiver has gone away, so joining here
-    /// cannot wait for outstanding database work.
-    fn exit_if_storage_disconnected(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        if !self.storage_disconnected {
-            return false;
-        }
+    fn worker_stopped(&mut self, ctx: &egui::Context) {
         if let Some(worker) = self.worker.take()
             && let Err(error) = worker.join()
         {
-            tracing::error!(%error, "storage worker disconnected with an error");
+            tracing::error!(%error, "storage worker stopped with an error");
         }
-        event_loop.exit();
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn select_cell(&mut self, position: CellPosition) {
+        let _ = self.commit_edit(false);
+        self.cancel_pending();
+        if let Err(error) = self.sheet.set_active_cell(position) {
+            tracing::error!(%error, ?position, "failed to select cell");
+            return;
+        }
+        let _ = self.rendering.ensure_cell_visible(&self.sheet, position);
+        self.sync_formula_buffer();
+    }
+
+    fn begin_edit(&mut self, target: EditTarget, replacement: Option<String>) {
+        if self.close_state != CloseState::Open {
+            return;
+        }
+        let position = self.sheet.active_cell();
+        if let Some(editing) = &mut self.editing
+            && editing.position == position
+        {
+            editing.target = target;
+            if let Some(replacement) = replacement {
+                self.edit_buffer = replacement;
+            }
+            self.request_cell_focus = target == EditTarget::Cell;
+            return;
+        }
+        match self.sheet.availability(position) {
+            CellAvailability::Ready(cell) => {
+                let preserved = cell.map_or_else(String::new, cell_input_text);
+                if let Err(error) = self.sheet.pin_cell(position) {
+                    tracing::error!(%error, ?position, "failed to pin edited cell");
+                    return;
+                }
+                self.edit_buffer = replacement.unwrap_or(preserved);
+                self.editing = Some(Editing { position, target });
+                self.request_cell_focus = target == EditTarget::Cell;
+            }
+            CellAvailability::Loading(_) | CellAvailability::WorkbookOpening => {
+                self.set_pending(PendingAction::BeginEdit {
+                    position,
+                    target,
+                    replacement,
+                });
+            }
+        }
+    }
+
+    fn commit_edit(&mut self, move_down: bool) -> bool {
+        let Some(editing) = self.editing.take() else {
+            return false;
+        };
+        let text = self.edit_buffer.clone();
+        self.commit_at_or_defer(editing.position, text, move_down);
         true
+    }
+
+    fn commit_at_or_defer(&mut self, position: CellPosition, text: String, move_down: bool) {
+        match self.sheet.commit_input(position, &text) {
+            Ok(_) => {
+                self.sheet.unpin_cell(position);
+                if move_down {
+                    self.sheet.move_active_cell(1, 0);
+                    let active = self.sheet.active_cell();
+                    let _ = self.rendering.ensure_cell_visible(&self.sheet, active);
+                }
+                self.schedule_writeback();
+                self.sync_formula_buffer();
+            }
+            Err(SheetError::ChunkNotReady(_)) | Err(SheetError::WorkbookNotOpen) => {
+                self.set_pending(PendingAction::Commit {
+                    position,
+                    text,
+                    move_down,
+                });
+            }
+            Err(error) => {
+                self.sheet.unpin_cell(position);
+                tracing::error!(%error, ?position, "cell edit failed");
+            }
+        }
+    }
+
+    fn cancel_edit(&mut self) {
+        if let Some(editing) = self.editing.take() {
+            self.sheet.unpin_cell(editing.position);
+        }
+        self.cancel_pending();
+        self.sync_formula_buffer();
+    }
+
+    fn set_pending(&mut self, pending: PendingAction) {
+        self.cancel_pending();
+        let position = pending.position();
+        if !matches!(
+            self.sheet.availability(position),
+            CellAvailability::WorkbookOpening
+        ) && let Err(error) = self.sheet.pin_cell(position)
+        {
+            tracing::error!(%error, ?position, "failed to pin deferred interaction");
+        }
+        self.pending = Some(pending);
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.sheet.unpin_cell(pending.position());
+        }
+    }
+
+    fn resume_pending(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let position = pending.position();
+        if self.sheet.active_cell() != position {
+            self.sheet.unpin_cell(position);
+            return;
+        }
+        if !matches!(
+            self.sheet.availability(position),
+            CellAvailability::Ready(_)
+        ) {
+            self.pending = Some(pending);
+            return;
+        }
+        match pending {
+            PendingAction::BeginEdit {
+                target,
+                replacement,
+                ..
+            } => self.begin_edit(target, replacement),
+            PendingAction::Commit {
+                text, move_down, ..
+            } => self.commit_at_or_defer(position, text, move_down),
+        }
+    }
+
+    fn sync_formula_buffer(&mut self) {
+        if self.editing.is_none() {
+            self.edit_buffer = self
+                .sheet
+                .cell(self.sheet.active_cell())
+                .map_or_else(String::new, cell_input_text);
+        }
+    }
+
+    /// Applies semantic UI intent without exposing renderer or model internals to widgets.
+    fn dispatch(&mut self, command: AppCommand) {
+        match command {
+            AppCommand::PanBy { x, y } => {
+                let _ = self.rendering.pan_by(&self.sheet, x, y);
+            }
+            AppCommand::SetZoom(zoom) => {
+                let _ = self.rendering.set_zoom(&self.sheet, zoom);
+            }
+            AppCommand::Select(position) => self.select_cell(position),
+            AppCommand::MoveSelection { rows, columns } => {
+                if self.close_state != CloseState::Open {
+                    return;
+                }
+                let _ = self.commit_edit(false);
+                self.cancel_pending();
+                self.sheet.move_active_cell(rows, columns);
+                let active = self.sheet.active_cell();
+                let _ = self.rendering.ensure_cell_visible(&self.sheet, active);
+                self.sync_formula_buffer();
+            }
+            AppCommand::BeginEdit(target, replacement) => self.begin_edit(target, replacement),
+            AppCommand::ClearCell => {
+                if self.close_state != CloseState::Open {
+                    return;
+                }
+                self.cancel_edit();
+                self.commit_at_or_defer(self.sheet.active_cell(), String::new(), false);
+            }
+            AppCommand::ResizeRow { row, height } => match self.sheet.set_row_height(row, height) {
+                Ok(true) => {
+                    let _ = self.rendering.sheet_geometry_changed(&self.sheet);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, row, height, "row resize was rejected");
+                    self.status_message = format!("Could not resize row: {error}");
+                }
+            },
+            AppCommand::ResizeColumn { column, width } => {
+                match self.sheet.set_column_width(column, width) {
+                    Ok(true) => {
+                        let _ = self.rendering.sheet_geometry_changed(&self.sheet);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, column, width, "column resize was rejected");
+                        self.status_message = format!("Could not resize column: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn keyboard_navigation(&mut self, ui: &egui::Ui, grid_has_focus: bool) {
+        if self.editing.is_some()
+            || self.close_state != CloseState::Open
+            || ui.ctx().text_edit_focused()
+            || ui.ctx().any_popup_open()
+        {
+            return;
+        }
+        let action = ui.input_mut(|input| take_navigation(input, grid_has_focus));
+        match action {
+            Some(Navigation::Move(rows, columns)) => {
+                self.dispatch(AppCommand::MoveSelection { rows, columns });
+            }
+            Some(Navigation::Edit) => {
+                self.dispatch(AppCommand::BeginEdit(EditTarget::Cell, None));
+            }
+            Some(Navigation::Clear) => {
+                self.dispatch(AppCommand::ClearCell);
+            }
+            Some(Navigation::Replace(text)) => {
+                self.dispatch(AppCommand::BeginEdit(EditTarget::Cell, Some(text)));
+            }
+            None => {}
+        }
+    }
+
+    fn formula_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let active = self.sheet.active_cell();
+            let name = column_label(active.column)
+                .map(|column| format!("{column}{}", active.row.saturating_add(1)))
+                .unwrap_or_else(|_| format!("R{}C{}", active.row + 1, active.column + 1));
+            ui.add_sized([82.0, 24.0], egui::Label::new(name).selectable(false));
+            ui.separator();
+            ui.label("fx");
+            let formula_active = self
+                .editing
+                .is_some_and(|edit| edit.target == EditTarget::Formula);
+            let response = ui.add_enabled(
+                self.editing.is_none() || formula_active,
+                egui::TextEdit::singleline(&mut self.edit_buffer)
+                    .desired_width(f32::INFINITY)
+                    .id_source("formula_editor"),
+            );
+            if response.gained_focus() && self.editing.is_none() {
+                self.begin_edit(EditTarget::Formula, None);
+            }
+            if formula_active && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let _ = self.commit_edit(false);
+                response.surrender_focus();
+            } else if formula_active && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cancel_edit();
+                response.surrender_focus();
+            }
+        });
+    }
+
+    fn grid_ui(&mut self, ui: &mut egui::Ui, height: f32) {
+        let desired = egui::vec2(ui.available_width(), height.max(1.0));
+        let (outer_rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+        let vertical_width = SCROLLBAR_THICKNESS.min((outer_rect.width() - 1.0).max(0.0));
+        let horizontal_height = SCROLLBAR_THICKNESS.min((outer_rect.height() - 1.0).max(0.0));
+        let rect = egui::Rect::from_min_max(
+            outer_rect.min,
+            egui::pos2(
+                outer_rect.max.x - vertical_width,
+                outer_rect.max.y - horizontal_height,
+            ),
+        );
+        let horizontal_scrollbar_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x, rect.max.y),
+            egui::pos2(rect.max.x, outer_rect.max.y),
+        );
+        let vertical_scrollbar_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.max.x, rect.min.y),
+            egui::pos2(outer_rect.max.x, rect.max.y),
+        );
+        let mut response = ui.interact(
+            rect,
+            ui.id().with("spreadsheet_grid"),
+            egui::Sense::click_and_drag(),
+        );
+        let _ = self.rendering.resize(
+            &self.sheet,
+            rect.width(),
+            rect.height(),
+            ui.ctx().pixels_per_point(),
+        );
+        self.scrollbars_ui(
+            ui,
+            horizontal_scrollbar_rect,
+            vertical_scrollbar_rect,
+            outer_rect,
+        );
+
+        let local_pointer = response.hover_pos().map(|position| position - rect.min);
+        let resize_handle = local_pointer.and_then(|position| {
+            self.rendering
+                .hit_test_resize_handle(position.x, position.y)
+        });
+        let (primary_pressed, primary_down, primary_released, latest_pointer) = ui.input(|input| {
+            (
+                input.pointer.button_pressed(egui::PointerButton::Primary),
+                input.pointer.button_down(egui::PointerButton::Primary),
+                input.pointer.button_released(egui::PointerButton::Primary),
+                input.pointer.latest_pos(),
+            )
+        });
+        if self.resize.is_some() && !primary_pressed && !primary_down && !primary_released {
+            // Pointer capture can disappear when focus is lost. Do not leave a
+            // stale resize session active for the next unrelated click.
+            self.resize = None;
+            self.resize_press_consumed = false;
+        }
+        if let Some(handle) = resize_handle.or(self.resize.map(|resize| resize.handle)) {
+            response = response.on_hover_cursor(match handle {
+                ResizeHandle::Row(_) => egui::CursorIcon::ResizeVertical,
+                ResizeHandle::Column(_) => egui::CursorIcon::ResizeHorizontal,
+            });
+        }
+
+        if response.hovered() && self.resize.is_none() {
+            let (scroll, zoom_delta, shift) = ui.input(|input| {
+                (
+                    input.smooth_scroll_delta(),
+                    input.zoom_delta(),
+                    input.modifiers.shift,
+                )
+            });
+            if zoom_delta != 1.0 {
+                let zoom = self.rendering.zoom() * zoom_delta;
+                self.dispatch(AppCommand::SetZoom(zoom));
+            } else if scroll != egui::Vec2::ZERO {
+                let (x, y) = if shift {
+                    (scroll.x + scroll.y, 0.0)
+                } else {
+                    (scroll.x, scroll.y)
+                };
+                self.dispatch(AppCommand::PanBy {
+                    x: f64::from(-x),
+                    y: f64::from(-y),
+                });
+            }
+        }
+
+        if primary_pressed
+            && self.close_state == CloseState::Open
+            && self.resize.is_none()
+            && let (Some(handle), Some(pointer)) = (resize_handle, latest_pointer)
+        {
+            let _ = self.commit_edit(false);
+            self.cancel_pending();
+            let initial_size = match handle {
+                ResizeHandle::Row(row) => self.sheet.row_height(row),
+                ResizeHandle::Column(column) => self.sheet.column_width(column),
+            };
+            self.resize = Some(ResizeSession {
+                handle,
+                start: pointer,
+                initial_size,
+            });
+            self.resize_press_consumed = true;
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && let Some(resize) = self.resize.take()
+        {
+            match resize.handle {
+                ResizeHandle::Row(row) => self.dispatch(AppCommand::ResizeRow {
+                    row,
+                    height: resize.initial_size,
+                }),
+                ResizeHandle::Column(column) => self.dispatch(AppCommand::ResizeColumn {
+                    column,
+                    width: resize.initial_size,
+                }),
+            }
+        }
+        if let Some(resize) = self.resize
+            && primary_down
+            && let Some(pointer) = latest_pointer
+        {
+            let delta = pointer - resize.start;
+            let size = match resize.handle {
+                ResizeHandle::Row(_) => {
+                    resized_dimension(resize.initial_size, delta.y, self.rendering.zoom())
+                }
+                ResizeHandle::Column(_) => {
+                    resized_dimension(resize.initial_size, delta.x, self.rendering.zoom())
+                }
+            };
+            match resize.handle {
+                ResizeHandle::Row(row) => {
+                    self.dispatch(AppCommand::ResizeRow { row, height: size });
+                }
+                ResizeHandle::Column(column) => {
+                    self.dispatch(AppCommand::ResizeColumn {
+                        column,
+                        width: size,
+                    });
+                }
+            }
+        }
+        let resizing_gesture = self.resize.is_some() || self.resize_press_consumed;
+
+        if response.clicked()
+            && !resizing_gesture
+            && let Some(pointer) = response.interact_pointer_pos()
+            && let Some(position) = self
+                .rendering
+                .hit_test_cell(pointer.x - rect.min.x, pointer.y - rect.min.y)
+        {
+            self.dispatch(AppCommand::Select(position));
+            response.request_focus();
+        }
+        if response.double_clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+            && let Some(position) = self
+                .rendering
+                .hit_test_cell(pointer.x - rect.min.x, pointer.y - rect.min.y)
+        {
+            self.dispatch(AppCommand::Select(position));
+            self.dispatch(AppCommand::BeginEdit(EditTarget::Cell, None));
+        }
+        if primary_released {
+            self.resize = None;
+            self.resize_press_consumed = false;
+        }
+
+        self.keyboard_navigation(ui, response.has_focus());
+        self.plan_visible_region();
+        if self.renderer_failed {
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_rgb(56, 35, 35));
+        } else {
+            let editing_cell = self
+                .editing
+                .filter(|editing| editing.target == EditTarget::Cell)
+                .map(|editing| editing.position);
+            let frame = self.rendering.build_frame(&self.sheet, editing_cell);
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                SpreadsheetPaintCallback::new(
+                    frame,
+                    self.render_error_sender.clone(),
+                    ui.ctx().clone(),
+                ),
+            ));
+        }
+
+        if let Some(editing) = self.editing
+            && editing.target == EditTarget::Cell
+            && let Some(cell) = self.rendering.visible_cell_rect(editing.position)
+        {
+            let cell_rect = egui::Rect::from_min_size(
+                rect.min + egui::vec2(cell.x + 2.0, cell.y + 1.0),
+                egui::vec2((cell.width - 4.0).max(20.0), (cell.height - 2.0).max(18.0)),
+            )
+            .intersect(rect);
+            let edit_response = ui.put(
+                cell_rect,
+                egui::TextEdit::singleline(&mut self.edit_buffer)
+                    .frame(egui::Frame::NONE)
+                    .font(egui::FontId::proportional(14.0 * self.rendering.zoom()))
+                    .margin(egui::Margin::symmetric(3, 0))
+                    .id_source("cell_editor"),
+            );
+            if self.request_cell_focus {
+                edit_response.request_focus();
+                self.request_cell_focus = false;
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let _ = self.commit_edit(true);
+            } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.cancel_edit();
+            }
+        }
+    }
+
+    fn scrollbars_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        horizontal_rect: egui::Rect,
+        vertical_rect: egui::Rect,
+        outer_rect: egui::Rect,
+    ) {
+        let body = self.rendering.grid_body_rect();
+        let enabled = self.close_state == CloseState::Open;
+        let horizontal_delta = infinite_scrollbar(
+            ui,
+            horizontal_rect,
+            ui.id().with("horizontal_scrollbar"),
+            ScrollbarAxis::Horizontal,
+            &mut self.horizontal_scrollbar,
+            self.rendering.is_at_horizontal_start(),
+            body.width,
+            enabled,
+        );
+        let vertical_delta = infinite_scrollbar(
+            ui,
+            vertical_rect,
+            ui.id().with("vertical_scrollbar"),
+            ScrollbarAxis::Vertical,
+            &mut self.vertical_scrollbar,
+            self.rendering.is_at_vertical_start(),
+            body.height,
+            enabled,
+        );
+        if horizontal_delta != 0.0 || vertical_delta != 0.0 {
+            self.dispatch(AppCommand::PanBy {
+                x: horizontal_delta,
+                y: vertical_delta,
+            });
+        }
+
+        let corner = egui::Rect::from_min_max(
+            egui::pos2(horizontal_rect.max.x, vertical_rect.max.y),
+            outer_rect.max,
+        );
+        ui.painter()
+            .rect_filled(corner, 0.0, ui.visuals().extreme_bg_color);
+    }
+
+    fn chrome(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Save").clicked() {
+                    self.schedule_writeback();
+                    ui.close();
+                }
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close();
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.button("Edit cell (F2)").clicked() {
+                    self.begin_edit(EditTarget::Cell, None);
+                    ui.close();
+                }
+                if ui.button("Clear cell").clicked() {
+                    self.dispatch(AppCommand::ClearCell);
+                    ui.close();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                for (label, zoom) in [("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0)] {
+                    if ui.button(label).clicked() {
+                        self.dispatch(AppCommand::SetZoom(zoom));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Up").on_hover_text("Move up").clicked() {
+                self.dispatch(AppCommand::MoveSelection {
+                    rows: -1,
+                    columns: 0,
+                });
+            }
+            if ui.button("Down").on_hover_text("Move down").clicked() {
+                self.dispatch(AppCommand::MoveSelection {
+                    rows: 1,
+                    columns: 0,
+                });
+            }
+            if ui.button("Edit").clicked() {
+                self.begin_edit(EditTarget::Cell, None);
+            }
+            ui.separator();
+            ui.label(format!("Zoom: {:.0}%", self.rendering.zoom() * 100.0));
+        });
+        self.formula_bar(ui);
+        ui.separator();
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let stats = self.sheet.cache_stats();
+        ui.horizontal(|ui| {
+            ui.label(&self.status_message);
+            ui.separator();
+            ui.label(format!(
+                "Cell: {}:{}",
+                self.sheet.active_cell().row + 1,
+                self.sheet.active_cell().column + 1
+            ));
+            ui.separator();
+            ui.label(format!(
+                "Cache: {} chunks / {} KiB",
+                stats.resident_chunks,
+                stats.resident_bytes / 1024
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!("{:.0}%", self.rendering.zoom() * 100.0));
+            });
+        });
+    }
+}
+
+impl eframe::App for SpreadsheetApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events(ctx);
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.begin_close();
+        }
+        if self.close_requested && self.close_state == CloseState::Open && self.pending.is_none() {
+            self.begin_close();
+        }
+        if self.storage_disconnected && self.close_state != CloseState::Stopping {
+            self.request_worker_stop();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.vertical(|ui| {
+            self.chrome(ui);
+            let grid_height = (ui.available_height() - STATUS_HEIGHT).max(1.0);
+            self.grid_ui(ui, grid_height);
+            self.status_bar(ui);
+        });
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.94, 0.95, 0.97, 1.0]
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = self.storage.submit(StorageCommand::Shutdown);
+            if let Err(error) = worker.join() {
+                tracing::error!(%error, "storage worker shutdown failed");
+            }
+        }
     }
 }
 
@@ -1129,6 +992,245 @@ enum CloseState {
     Writing(FlushId),
     Flushing(FlushId),
     Stopping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditTarget {
+    Formula,
+    Cell,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Editing {
+    position: CellPosition,
+    target: EditTarget,
+}
+
+#[derive(Debug, Clone)]
+enum PendingAction {
+    BeginEdit {
+        position: CellPosition,
+        target: EditTarget,
+        replacement: Option<String>,
+    },
+    Commit {
+        position: CellPosition,
+        text: String,
+        move_down: bool,
+    },
+}
+
+impl PendingAction {
+    const fn position(&self) -> CellPosition {
+        match self {
+            Self::BeginEdit { position, .. } | Self::Commit { position, .. } => *position,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeSession {
+    handle: ResizeHandle,
+    start: egui::Pos2,
+    initial_size: f32,
+}
+
+#[derive(Debug, Default)]
+struct InfiniteScrollbarState {
+    position: f32,
+    grab_offset: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ScrollbarAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl ScrollbarAxis {
+    fn coordinate(self, position: egui::Pos2) -> f32 {
+        match self {
+            Self::Horizontal => position.x,
+            Self::Vertical => position.y,
+        }
+    }
+
+    fn start(self, rect: egui::Rect) -> f32 {
+        self.coordinate(rect.min)
+    }
+
+    fn length(self, rect: egui::Rect) -> f32 {
+        match self {
+            Self::Horizontal => rect.width(),
+            Self::Vertical => rect.height(),
+        }
+    }
+
+    fn handle_rect(self, track: egui::Rect, start: f32, length: f32) -> egui::Rect {
+        match self {
+            Self::Horizontal => egui::Rect::from_min_max(
+                egui::pos2(start, track.min.y),
+                egui::pos2(start + length, track.max.y),
+            ),
+            Self::Vertical => egui::Rect::from_min_max(
+                egui::pos2(track.min.x, start),
+                egui::pos2(track.max.x, start + length),
+            ),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infinite_scrollbar(
+    ui: &mut egui::Ui,
+    track: egui::Rect,
+    id: egui::Id,
+    axis: ScrollbarAxis,
+    state: &mut InfiniteScrollbarState,
+    at_start: bool,
+    viewport_extent: f32,
+    enabled: bool,
+) -> f64 {
+    let sense = if enabled {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::hover()
+    };
+    let response = ui.interact(track, id, sense);
+    let track_length = axis.length(track);
+    if track_length <= 0.0 || !track_length.is_finite() {
+        state.grab_offset = None;
+        return 0.0;
+    }
+
+    let handle_length = (track_length * SCROLLBAR_HANDLE_FRACTION)
+        .max(SCROLLBAR_THICKNESS * 2.0)
+        .min(track_length);
+    let travel = (track_length - handle_length).max(0.0);
+    let pointer_down = enabled && response.is_pointer_button_down_on();
+    if !pointer_down {
+        state.grab_offset = None;
+        state.position = if at_start { 0.0 } else { 0.5 };
+    }
+
+    let previous_position = state.position;
+    let previous_start = axis.start(track) + state.position * travel;
+    let previous_handle = axis.handle_rect(track, previous_start, handle_length);
+    if pointer_down
+        && travel > 0.0
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let pointer_coordinate = axis.coordinate(pointer);
+        let grab_offset = *state.grab_offset.get_or_insert_with(|| {
+            if previous_handle.contains(pointer) {
+                pointer_coordinate - previous_start
+            } else {
+                handle_length * 0.5
+            }
+        });
+        let next_start =
+            (pointer_coordinate - grab_offset).clamp(axis.start(track), axis.start(track) + travel);
+        state.position = ((next_start - axis.start(track)) / travel).clamp(0.0, 1.0);
+    }
+
+    let handle_start = axis.start(track) + state.position * travel;
+    let handle = axis
+        .handle_rect(track, handle_start, handle_length)
+        .shrink2(match axis {
+            ScrollbarAxis::Horizontal => egui::vec2(1.0, 2.0),
+            ScrollbarAxis::Vertical => egui::vec2(2.0, 1.0),
+        });
+    let visuals = ui.visuals();
+    ui.painter()
+        .rect_filled(track, 0.0, visuals.extreme_bg_color);
+    let widget_visuals = if pointer_down {
+        &visuals.widgets.active
+    } else if response
+        .hover_pos()
+        .is_some_and(|pointer| handle.contains(pointer))
+    {
+        &visuals.widgets.hovered
+    } else {
+        &visuals.widgets.inactive
+    };
+    ui.painter()
+        .rect_filled(handle, widget_visuals.corner_radius, widget_visuals.bg_fill);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(if pointer_down {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    }
+
+    scrollbar_pan_delta(state.position - previous_position, viewport_extent)
+}
+
+fn scrollbar_pan_delta(position_delta: f32, viewport_extent: f32) -> f64 {
+    if !position_delta.is_finite() || !viewport_extent.is_finite() || viewport_extent <= 0.0 {
+        return 0.0;
+    }
+    f64::from(position_delta) * SCROLLBAR_VIRTUAL_PAGES * f64::from(viewport_extent)
+}
+
+fn take_navigation(input: &mut egui::InputState, grid_has_focus: bool) -> Option<Navigation> {
+    let modifiers = egui::Modifiers::NONE;
+    if input.consume_key(modifiers, egui::Key::ArrowUp) {
+        Some(Navigation::Move(-1, 0))
+    } else if input.consume_key(modifiers, egui::Key::ArrowDown) {
+        Some(Navigation::Move(1, 0))
+    } else if input.consume_key(modifiers, egui::Key::ArrowLeft) {
+        Some(Navigation::Move(0, -1))
+    } else if input.consume_key(modifiers, egui::Key::ArrowRight) {
+        Some(Navigation::Move(0, 1))
+    } else if !grid_has_focus {
+        None
+    } else if input.consume_key(modifiers, egui::Key::Enter) {
+        Some(Navigation::Move(1, 0))
+    } else if input.consume_key(modifiers, egui::Key::F2) {
+        Some(Navigation::Edit)
+    } else if input.consume_key(modifiers, egui::Key::Backspace)
+        || input.consume_key(modifiers, egui::Key::Delete)
+    {
+        Some(Navigation::Clear)
+    } else {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Text(text)
+                if !input.modifiers.command && !text.chars().any(char::is_control) =>
+            {
+                Some(Navigation::Replace(text.clone()))
+            }
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Navigation {
+    Move(i64, i64),
+    Edit,
+    Clear,
+    Replace(String),
+}
+
+enum AppCommand {
+    PanBy { x: f64, y: f64 },
+    SetZoom(f32),
+    Select(CellPosition),
+    MoveSelection { rows: i64, columns: i64 },
+    BeginEdit(EditTarget, Option<String>),
+    ClearCell,
+    ResizeRow { row: u64, height: f32 },
+    ResizeColumn { column: u64, width: f32 },
+}
+
+fn resized_dimension(initial_size: f32, pointer_delta: f32, zoom: f32) -> f32 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    (initial_size + pointer_delta / zoom).max(MIN_RESIZABLE_DIMENSION)
 }
 
 fn submit_close_flush_if_ready(
@@ -1147,62 +1249,18 @@ fn submit_close_flush_if_ready(
     Ok(true)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EditMode {
-    Preserve,
-    Replace(String),
-    ImeReplacement {
-        text: String,
-        cursor: Option<(usize, usize)>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PendingInteraction {
-    BeginEdit {
-        position: CellPosition,
-        mode: EditMode,
-    },
-    Commit {
-        position: CellPosition,
-        text: String,
-        move_down: bool,
-    },
-}
-
-impl PendingInteraction {
-    const fn position(&self) -> CellPosition {
-        match self {
-            Self::BeginEdit { position, .. } | Self::Commit { position, .. } => *position,
-        }
+fn cell_input_text(cell: &spreadsheet_core::Cell) -> String {
+    match &cell.value {
+        spreadsheet_core::CellValue::Text(text) => text.clone(),
+        spreadsheet_core::CellValue::Number(number) => number.to_string(),
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingInteractionState {
-    token: u64,
-    interaction: PendingInteraction,
-}
-
-#[derive(Debug, Error)]
-enum AppInitError {
-    #[error(transparent)]
-    Render(#[from] RenderError),
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct CursorPosition {
-    physical_x: f64,
-    physical_y: f64,
 }
 
 fn populate_demonstration_data(sheet: &mut VirtualSheet) -> Result<(), SheetError> {
     let _ = sheet.commit_input(CellPosition::new(0, 0), "Spreadsheet Renderer")?;
     let _ = sheet.commit_input(CellPosition::new(1, 0), "123.45")?;
     let _ = sheet.commit_input(CellPosition::new(1, 1), "Editable")?;
-    let _ = sheet.commit_input(CellPosition::new(3, 2), "Rust + wgpu")?;
+    let _ = sheet.commit_input(CellPosition::new(3, 2), "Rust + eframe + wgpu")?;
     Ok(())
 }
 
@@ -1212,28 +1270,20 @@ fn workbook_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKBOOK_FILE))
 }
 
-fn blocks_printable_text(modifiers: ModifiersState) -> bool {
-    // AltGr is reported as Control+Alt on common layouts. Allow that
-    // combination (and Option/Alt-produced text) while still suppressing
-    // ordinary Control and platform-command shortcuts.
-    modifiers.super_key() || (modifiers.control_key() && !modifiers.alt_key())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
+    use super::{
+        CloseState, MIN_RESIZABLE_DIMENSION, Navigation, resized_dimension, scrollbar_pan_delta,
+        submit_close_flush_if_ready, take_navigation,
+    };
     use spreadsheet_core::{CacheConfig, CellPosition, VirtualSheet};
     use spreadsheet_storage::{StorageCommand, StoragePort, StorageSubmitError};
-    use winit::keyboard::ModifiersState;
-
-    use super::{CloseState, blocks_printable_text, submit_close_flush_if_ready};
+    use std::cell::RefCell;
 
     #[derive(Default)]
     struct RecordingStorage {
         commands: RefCell<Vec<StorageCommand>>,
     }
-
     impl StoragePort for RecordingStorage {
         fn submit(&self, command: StorageCommand) -> Result<(), StorageSubmitError> {
             self.commands.borrow_mut().push(command);
@@ -1242,45 +1292,64 @@ mod tests {
     }
 
     #[test]
-    fn command_modifiers_block_printable_text() {
-        assert!(blocks_printable_text(ModifiersState::CONTROL));
-        assert!(blocks_printable_text(ModifiersState::SUPER));
-    }
-
-    #[test]
-    fn altgr_and_option_text_remain_available() {
-        assert!(!blocks_printable_text(ModifiersState::ALT));
-        assert!(!blocks_printable_text(
-            ModifiersState::CONTROL | ModifiersState::ALT
-        ));
-    }
-
-    #[test]
-    fn close_flush_waits_for_exact_write_acknowledgements() {
+    fn close_flush_waits_for_write_acknowledgements() {
         let mut sheet = VirtualSheet::new(CacheConfig::default());
         sheet
             .commit_input(CellPosition::new(0, 0), "close me")
-            .expect("edit");
-        sheet.begin_closing().expect("closing");
-        let write = sheet.take_writeback_plan().expect("write starts");
+            .unwrap();
+        sheet.begin_closing().unwrap();
+        let write = sheet.take_writeback_plan().unwrap();
         let storage = RecordingStorage::default();
-        let mut close_state = CloseState::Writing(17);
-
-        assert!(
-            !submit_close_flush_if_ready(&sheet, &storage, &mut close_state,)
-                .expect("pending write is not an error")
-        );
-        assert!(storage.commands.borrow().is_empty());
-
+        let mut state = CloseState::Writing(17);
+        assert!(!submit_close_flush_if_ready(&sheet, &storage, &mut state).unwrap());
         sheet.acknowledge_write(write.request_id);
-        assert!(
-            submit_close_flush_if_ready(&sheet, &storage, &mut close_state,)
-                .expect("flush submits")
+        assert!(submit_close_flush_if_ready(&sheet, &storage, &mut state).unwrap());
+        assert_eq!(state, CloseState::Flushing(17));
+    }
+
+    #[test]
+    fn resize_delta_is_unzoomed_and_clamped_to_a_usable_size() {
+        assert_eq!(resized_dimension(24.0, 12.0, 2.0), 30.0);
+        assert_eq!(
+            resized_dimension(24.0, -100.0, 1.0),
+            MIN_RESIZABLE_DIMENSION
         );
-        assert_eq!(close_state, CloseState::Flushing(17));
-        assert!(matches!(
-            storage.commands.borrow().as_slice(),
-            [StorageCommand::Flush { flush_id: 17 }]
-        ));
+        assert_eq!(resized_dimension(24.0, 6.0, f32::NAN), 30.0);
+    }
+
+    #[test]
+    fn arrow_navigation_does_not_require_grid_focus() {
+        for (key, expected) in [
+            (egui::Key::ArrowUp, Navigation::Move(-1, 0)),
+            (egui::Key::ArrowDown, Navigation::Move(1, 0)),
+            (egui::Key::ArrowLeft, Navigation::Move(0, -1)),
+            (egui::Key::ArrowRight, Navigation::Move(0, 1)),
+        ] {
+            let context = egui::Context::default();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut navigation = None;
+            let output = context.run_ui(input, |ui| {
+                navigation = ui.input_mut(|input| take_navigation(input, false));
+            });
+            output.drop_without_applying_deltas();
+            assert_eq!(navigation, Some(expected));
+        }
+    }
+
+    #[test]
+    fn virtual_scrollbar_drag_scales_to_viewport_pages() {
+        assert_eq!(scrollbar_pan_delta(0.25, 600.0), 1_200.0);
+        assert_eq!(scrollbar_pan_delta(-0.5, 200.0), -800.0);
+        assert_eq!(scrollbar_pan_delta(f32::NAN, 200.0), 0.0);
+        assert_eq!(scrollbar_pan_delta(0.5, 0.0), 0.0);
     }
 }

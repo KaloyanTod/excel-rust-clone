@@ -1,131 +1,91 @@
-# Renderer controller API
+# Renderer controller and callback API
 
-`spreadsheet_renderer::RendererController` is the stateful rendering boundary for application
-code. It owns the GPU renderer, logical viewport, prepared visible layout, hit testing, and surface
-retry classification. It borrows a sheet through `&dyn SheetView` for each operation and never owns
-or mutates the workbook.
+`spreadsheet_renderer::RendererController` is a CPU-only boundary. It owns the logical viewport
+origin, spreadsheet zoom, prepared visible layout, hit testing, and frame generation. It owns no
+window, surface, device, queue, sheet, or storage handle.
 
-## Create the controller
+## Application lifecycle
 
-Construct it after the window and sheet exist. Keep the application-owned `Arc<Window>` for event
-loop operations; the controller retains the same window for the presentation surface.
+Create it from the application-owned prepared sheet view:
 
 ```rust,ignore
-use spreadsheet_renderer::RendererController;
-
-let rendering = RendererController::new(window.clone(), &sheet).await?;
+let mut rendering = RendererController::new(&sheet);
 ```
 
-The constructor reads the current physical window size and DPI scale, sanitizes the scale factor,
-and prepares a coherent initial layout before returning.
-
-## Translate window and pointer events
-
-Window resize and DPI changes must go through `resize` so the GPU surface, logical viewport, scroll
-origin, and visible layout change together.
-
-Cancel active resize-drag and click-tracking state before applying a size or DPI change. Drag
-origins are logical coordinates and must not survive a coordinate-space change.
+Each egui pass allocates a central rectangle and updates the controller with logical points and the
+display scale:
 
 ```rust,ignore
-rendering.resize(&sheet, size.width, size.height, scale_factor);
+rendering.resize(
+    &sheet,
+    grid_rect.width(),
+    grid_rect.height(),
+    ui.ctx().pixels_per_point(),
+);
 ```
 
-Pointer positions from `winit` are physical pixels. Convert them before hit testing:
+Pointer coordinates passed to `hit_test_cell`, `hit_test_resize_handle`, and
+`visible_cell_rect` are local to this rectangle. Panning is logical viewport movement; no finite
+egui scroll extent represents the sheet. The desktop app presents rebasing virtual scrollbars that
+translate thumb movement into `pan_by` deltas; `is_at_horizontal_start` and
+`is_at_vertical_start` let their thumbs represent the A1 boundary without exposing viewport
+internals. `set_zoom` changes only spreadsheet geometry and anchors the visible active cell where
+viewport bounds permit.
+
+After a row-height or column-width model mutation, call `sheet_geometry_changed`. After keyboard
+navigation, call `ensure_cell_visible` rather than mutating viewport internals.
+
+## Streaming and frame preparation
+
+The required order is:
 
 ```rust,ignore
-let (x, y) = rendering.physical_to_logical(position.x, position.y);
-
-if let Some(handle) = rendering.hit_test_resize_handle(x, y) {
-    // Begin an application-owned row or column resize gesture.
-} else if let Some(cell) = rendering.hit_test_cell(x, y) {
-    // Update the application-owned sheet selection.
-}
-```
-
-Keep wheel-delta interpretation in the application layer, then pan with logical pixels:
-
-```rust,ignore
-rendering.pan_by(&sheet, -f64::from(delta.x), -f64::from(delta.y));
-```
-
-Use `scale_factor()` when input conversion needs the current sanitized DPI scale.
-
-## Notify geometry mutations
-
-The application still owns sheet mutations. Immediately notify the controller after a successful
-row-height or column-width change, or after installing model state that can replace dimensions:
-
-```rust,ignore
-if sheet.set_column_width(column, width)? {
-    rendering.sheet_geometry_changed(&sheet);
-}
-```
-
-This hook rebuilds layout even when the visible cell region does not change, because visible row or
-column rectangles may still have changed. Cell value edits do not require this hook.
-
-To reveal a selection after navigation or editing, use the semantic operation instead of changing
-the viewport directly:
-
-```rust,ignore
-rendering.ensure_cell_visible(&sheet, sheet.active_cell());
-```
-
-## Prepare and draw a frame
-
-Call `prepare_frame` before storage planning. Its `FrameMetrics` is the only visible-layout state
-application code needs. `rows` and `columns` include the renderer's prepared overscan cells.
-
-```rust,ignore
-use spreadsheet_renderer::{EditorRenderState, FrameOutcome};
-
 let metrics = rendering.prepare_frame(&sheet);
-if planned_region != Some(metrics.region) {
-    view_epoch = view_epoch.saturating_add(1);
-    planned_region = Some(metrics.region);
-}
-let (prepare_stats, load_plan) = sheet.plan_region(metrics.region, view_epoch);
+let (_, load_plan) = sheet.plan_region(metrics.region, view_epoch);
+// Submit load_plan to the application-owned worker without blocking.
 
-// Submit application-owned storage work, then build the optional editor overlay.
-let editor = Some(EditorRenderState::new(text, caret_byte_index, caret_visible));
-
-match rendering.draw(&sheet, editor) {
-    Ok(FrameOutcome::Complete) => {}
-    Ok(FrameOutcome::Retry) => window.request_redraw(),
-    Err(error) => {
-        tracing::error!(%error, "unrecoverable renderer failure");
-        begin_graceful_close();
-    }
-}
+let editing_cell = edit_session.map(|edit| edit.position);
+let frame = rendering.build_frame(&sheet, editing_cell);
 ```
 
-Frame results have these application meanings:
+`FrameMetrics::region` is the visible region plus bounded overscan. `build_frame` resolves grid
+vertices and text from the cache-only `SheetView` boundary into an owned
+`Arc<PreparedRenderFrame>`. Passing the edited cell suppresses its GPU text so the egui editor does
+not draw a duplicate value. Frame generations increase monotonically.
 
-| Result | Meaning | Application action |
-| --- | --- | --- |
-| `Complete` | Frame rendered, drawing was inactive, or the window is occluded | Wait for the next normal event |
-| `Retry` | Surface timed out, became outdated, or was recovered after loss | Request another redraw |
-| `Err(RenderError)` | Fatal validation, device, text, surface-support, or memory failure | Apply application shutdown policy |
+## GPU resource registration
 
-Occlusion is deliberately `Complete`, not `Retry`, so a hidden window cannot create a hot redraw
-loop. `prepare_frame` deliberately refreshes layout before storage planning. Do not perform storage,
-compression, codec, or blocking work in `draw` or in the renderer crate.
+Eframe must run with `eframe::Renderer::Wgpu`. During `AppCreator` initialization, register the
+spreadsheet resources from eframe's existing render state:
 
-## IME, caret, and semantic queries
+```rust,ignore
+let render_state = cc.wgpu_render_state.as_ref().ok_or(init_error)?;
+spreadsheet_renderer::install_callback_renderer(render_state);
+```
 
-Use `visible_cell_rect` for the active cell's IME area and `grid_body_rect` as the fallback location.
-Both return logical coordinates. Use `is_drawable` to suspend caret timers while the window is
-zero-sized. `metrics` returns the currently prepared region and row/column counts without forcing a
-refresh.
+The registration lock is held only while inserting `SpreadsheetGpuRenderer` into
+`callback_resources`. The supplied target format is used for both the grid pipeline and glyphon.
 
-## Extending the API
+Add a callback for the allocated rectangle:
 
-Add a semantic query or operation when a future feature needs renderer information. Keep
-`SpreadsheetRenderer`, `Viewport`, and `VisibleLayout` inside the controller for stateful
-application flows; do not add raw mutable getters. Pure algorithms in
-`spreadsheet_renderer::geometry` remain available for stateless library use and isolated geometry
-tests.
+```rust,ignore
+ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+    grid_rect,
+    SpreadsheetPaintCallback::new(
+        frame,
+        renderer_error_sender.clone(),
+        ui.ctx().clone(),
+    ),
+));
+```
 
-Application code remains responsible for the window event loop, sheet and storage ownership,
-editor and gesture state, redraw requests, and fatal-error shutdown policy.
+Callback `prepare` retrieves persistent GPU resources, uploads the owned vertices, and prepares
+glyphon text. Callback `paint` issues grid and text draw calls into the render pass supplied by
+egui-wgpu. Missing resources and glyphon errors are sent through the non-blocking error channel;
+the callback requests one repaint so `App::logic` can drain the error. The application then
+disables the failing callback, preventing an error-driven repaint loop. The callback never locks
+application state or accesses storage.
+
+Surface acquisition, resize, lost/outdated recovery, submission, and presentation are exclusively
+eframe responsibilities. Do not reintroduce surface retry classifications or a second graphics
+device into this crate.

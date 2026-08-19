@@ -6,14 +6,14 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.97"
 
 [dependencies]
-pollster = "1.0.1"
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
 spreadsheet-core = { path = "../spreadsheet-core" }
 spreadsheet-renderer = { path = "../spreadsheet-renderer" }
 spreadsheet-storage = { path = "../spreadsheet-storage" }
-thiserror = "2.0.19"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-winit = "0.30.13"
 
 [lints.rust]
 unsafe_code = "forbid"
