@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use spreadsheet_core::{ChunkKey, ChunkSummary, ChunkWriteSnapshot};
+use spreadsheet_core::{ChunkKey, ChunkSummary, ChunkTotals, ChunkWriteSnapshot};
 
 use crate::StorageError;
 
@@ -69,6 +69,9 @@ pub struct OpenedWorkbook {
     /// Stored bounds of allocated chunks. Chunks written before summaries
     /// existed are absent and start with conservative bounds.
     pub chunk_summaries: HashMap<ChunkKey, ChunkSummary>,
+    /// Stored per-column totals of allocated chunks. Chunks written before
+    /// totals existed are absent, so aggregates load them instead.
+    pub chunk_totals: HashMap<ChunkKey, ChunkTotals>,
 }
 
 /// Result of an open command.

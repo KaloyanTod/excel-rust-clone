@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{CellValue, DecodedChunk};
+use crate::{CellValue, ChunkSummary, DecodedChunk};
 
 /// Compensated (Neumaier) summation: accurate when large values cancel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -100,6 +100,28 @@ impl ChunkTotals {
             .windows(2)
             .all(|pair| pair[0].0 < pair[1].0)
             .then_some(Self { columns })
+    }
+
+    /// Returns whether these totals could describe a non-empty chunk with
+    /// `summary`: every column lies inside its bounds and holds cells, the
+    /// cell counts add up to the summary's, and no number is NaN. Stored
+    /// totals that fail this are dropped, so the chunk is loaded instead.
+    #[must_use]
+    pub fn is_consistent_with(&self, summary: &ChunkSummary) -> bool {
+        let mut cells = 0_u64;
+        for (column, totals) in &self.columns {
+            let numbers_ok =
+                totals.numbers == 0 || (!totals.sum.is_nan() && totals.min <= totals.max);
+            if !(summary.first_column..=summary.last_column).contains(column)
+                || totals.cells == 0
+                || totals.numbers > totals.cells
+                || !numbers_ok
+            {
+                return false;
+            }
+            cells += u64::from(totals.cells);
+        }
+        cells > 0 && cells == u64::from(summary.cells)
     }
 
     /// Returns the used columns and their totals in column order.
@@ -213,7 +235,7 @@ impl RangeAccumulator {
 #[cfg(test)]
 mod tests {
     use super::{ChunkTotals, ColumnTotals, NeumaierSum, RangeTotals};
-    use crate::{Cell, CellValue, DecodedChunk, ErrorKind, LocalCellPosition};
+    use crate::{Cell, CellValue, ChunkSummary, DecodedChunk, ErrorKind, LocalCellPosition};
 
     fn chunk(cells: &[(u32, u32, CellValue)]) -> DecodedChunk {
         let mut chunk = DecodedChunk::default();
@@ -299,5 +321,77 @@ mod tests {
         assert!(ChunkTotals::from_columns(vec![(1, column), (4, column)]).is_some());
         assert!(ChunkTotals::from_columns(vec![(4, column), (1, column)]).is_none());
         assert!(ChunkTotals::from_columns(vec![(2, column), (2, column)]).is_none());
+    }
+
+    #[test]
+    fn totals_must_agree_with_the_chunk_summary() {
+        let data = chunk(&[
+            (3, 1, CellValue::Number(2.0)),
+            (9, 1, CellValue::Text("x".to_owned())),
+            (5, 4, CellValue::Number(-1.0)),
+        ]);
+        let summary = data.summary().expect("chunk has cells");
+        let totals = ChunkTotals::of(&data);
+        assert!(totals.is_consistent_with(&summary));
+
+        let column = |cells, numbers, min: f64, max: f64| ColumnTotals {
+            cells,
+            numbers,
+            sum: 0.0,
+            min,
+            max,
+        };
+        let inconsistent = [
+            (
+                "too few cells",
+                vec![(1, column(1, 1, 2.0, 2.0)), (4, column(1, 1, -1.0, -1.0))],
+            ),
+            (
+                "column outside the bounds",
+                vec![(0, column(2, 1, 2.0, 2.0)), (4, column(1, 1, -1.0, -1.0))],
+            ),
+            (
+                "more numbers than cells",
+                vec![(1, column(2, 3, 2.0, 2.0)), (4, column(1, 1, -1.0, -1.0))],
+            ),
+            (
+                "an empty column",
+                vec![(1, column(0, 0, 0.0, 0.0)), (4, column(3, 1, -1.0, -1.0))],
+            ),
+            (
+                "inverted extremes",
+                vec![(1, column(2, 1, 3.0, 2.0)), (4, column(1, 1, -1.0, -1.0))],
+            ),
+            (
+                "not a number",
+                vec![
+                    (1, column(2, 1, f64::NAN, 2.0)),
+                    (4, column(1, 1, -1.0, -1.0)),
+                ],
+            ),
+        ];
+        for (case, columns) in inconsistent {
+            let totals = ChunkTotals::from_columns(columns).expect("sorted columns");
+            assert!(!totals.is_consistent_with(&summary), "{case}");
+        }
+        let nan_sum = ChunkTotals::from_columns(vec![
+            (
+                1,
+                ColumnTotals {
+                    sum: f64::NAN,
+                    ..column(2, 1, 2.0, 2.0)
+                },
+            ),
+            (4, column(1, 1, -1.0, -1.0)),
+        ])
+        .expect("sorted columns");
+        assert!(!nan_sum.is_consistent_with(&summary), "NaN sum");
+        assert!(
+            !ChunkTotals::default().is_consistent_with(&ChunkSummary {
+                cells: 0,
+                ..summary
+            }),
+            "an empty chunk has no summary to agree with"
+        );
     }
 }

@@ -417,6 +417,7 @@ impl WorkbookSession {
             return;
         }
         self.sheet.install_chunk_summaries(opened.chunk_summaries);
+        self.sheet.install_chunk_totals(opened.chunk_totals);
         self.seen_revision = self.sheet.revision();
         if is_new && !self.config.seed_new_workbook.is_empty() {
             let seed = self

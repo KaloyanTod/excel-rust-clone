@@ -246,6 +246,97 @@ fn inserted_rows_and_exact_bounds_survive_a_reopen() {
     worker.join().expect("worker joins");
 }
 
+#[test]
+fn stored_totals_answer_sums_after_a_reopen_without_loading_chunks() {
+    let file = NamedTempFile::new().expect("temporary workbook path");
+    let path = file.path().to_path_buf();
+    let rows = 3 * 4096;
+
+    let (events_tx, events_rx) = mpsc::channel();
+    let (storage, worker) = spawn_native_worker_for_path(&path, move |event| {
+        events_tx.send(event).expect("test receiver remains live");
+    })
+    .expect("worker starts");
+    let opened = match events_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::Opened(opened)) => opened.result.expect("new workbook opens"),
+        other => panic!("unexpected open event: {other:?}"),
+    };
+    let mut sheet = VirtualSheet::opening(CacheConfig::default());
+    sheet
+        .install_opened(opened.metadata, opened.allocated_chunks)
+        .expect("installs");
+    let mut expected = 0.0;
+    for row in (0..rows).step_by(7) {
+        let value = (row as f64) * 0.1 - 300.0;
+        sheet
+            .commit_input(CellPosition::new(row, 0), &value.to_string())
+            .expect("edit");
+        expected += value;
+    }
+    sheet
+        .commit_input(CellPosition::new(1, 0), "label")
+        .expect("edit");
+    sheet
+        .commit_input(CellPosition::new(2, 0), "TRUE")
+        .expect("edit");
+    submit_all_writeback(&storage, &events_rx, &mut sheet);
+    // Overwrite a stored value: the second write must replace its totals.
+    sheet
+        .commit_input(CellPosition::new(0, 0), "1000")
+        .expect("edit");
+    expected += 1000.0 + 300.0;
+    submit_all_writeback(&storage, &events_rx, &mut sheet);
+    storage
+        .submit(StorageCommand::Shutdown)
+        .expect("shutdown submits");
+    assert!(matches!(
+        events_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::WorkerStopped)
+    ));
+    worker.join().expect("worker joins");
+
+    let (reopen_tx, reopen_rx) = mpsc::channel();
+    let (storage, worker) = spawn_native_worker_for_path(&path, move |event| {
+        reopen_tx.send(event).expect("reopen receiver remains live");
+    })
+    .expect("reopen worker starts");
+    let opened = match reopen_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::Opened(opened)) => opened.result.expect("workbook reopens"),
+        other => panic!("unexpected reopen event: {other:?}"),
+    };
+    assert_eq!(opened.chunk_totals.len(), 3, "every chunk stored totals");
+    let mut reopened = VirtualSheet::opening(CacheConfig::default());
+    reopened
+        .install_opened(opened.metadata, opened.allocated_chunks)
+        .expect("installs");
+    reopened.install_chunk_summaries(opened.chunk_summaries);
+    reopened.install_chunk_totals(opened.chunk_totals);
+
+    let column = CellRegion::new(0, rows, 0, 1).expect("column A");
+    let aggregate = reopened.aggregate(column);
+    assert!(aggregate.is_complete(), "{:?}", aggregate.missing);
+    assert!(aggregate.scanned.is_empty(), "nothing was resident");
+    let numbers = (0..rows).step_by(7).count() as u64;
+    assert_eq!(aggregate.totals.numbers, numbers);
+    assert_eq!(aggregate.totals.cells, numbers + 2);
+    assert!(
+        (aggregate.totals.sum - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+        "{} vs {expected}",
+        aggregate.totals.sum
+    );
+    assert_eq!(aggregate.totals.max, Some(1000.0));
+    assert_eq!(reopened.cache_stats().resident_chunks, 0, "nothing loaded");
+
+    storage
+        .submit(StorageCommand::Shutdown)
+        .expect("shutdown submits");
+    assert!(matches!(
+        reopen_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::WorkerStopped)
+    ));
+    worker.join().expect("worker joins");
+}
+
 fn submit_all_writeback(
     storage: &impl StoragePort,
     events: &mpsc::Receiver<StorageEvent>,

@@ -8,12 +8,12 @@ use std::{
 };
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use spreadsheet_core::{ChunkKey, ChunkShape, ChunkWriteSnapshot};
+use spreadsheet_core::{ChunkKey, ChunkShape, ChunkTotals, ChunkWriteSnapshot};
 
 use crate::{
     ChunkWriteAcknowledgement, LoadedBatch, LoadedChunk, OpenedWorkbook, StorageError,
-    UnreadableChunk, WorkbookMetadataSnapshot, decode_chunk, decode_chunk_summary, decode_metadata,
-    encode_chunk, encode_chunk_summary, encode_metadata,
+    UnreadableChunk, WorkbookMetadataSnapshot, decode_chunk, decode_chunk_index_entry,
+    decode_metadata, encode_chunk, encode_chunk_index_entry, encode_metadata,
 };
 
 const WORKBOOK_METADATA_KEY: &str = "workbook";
@@ -77,11 +77,12 @@ impl RedbBackend {
             }
             keys
         };
-        let chunk_summaries = {
+        let (chunk_summaries, chunk_totals) = {
             let table = read
                 .open_table(CHUNK_INDEX)
                 .map_err(|error| StorageError::Transaction(error.to_string()))?;
             let mut summaries = HashMap::new();
+            let mut totals = HashMap::new();
             let entries = table
                 .iter()
                 .map_err(|error| StorageError::Transaction(error.to_string()))?;
@@ -91,20 +92,25 @@ impl RedbBackend {
                 let Ok(key) = decode_chunk_key(key.value()) else {
                     continue;
                 };
-                // A bad summary only makes that chunk's bounds conservative.
-                match decode_chunk_summary(value.value(), chunk_shape) {
-                    Some(summary) if allocated_chunks.contains(&key) => {
-                        let _ = summaries.insert(key, summary);
+                // A bad entry only makes that chunk's bounds conservative and
+                // sends aggregates to the chunk itself.
+                match decode_chunk_index_entry(value.value(), chunk_shape) {
+                    Some(entry) if allocated_chunks.contains(&key) => {
+                        let _ = summaries.insert(key, entry.summary);
+                        if let Some(entry_totals) = entry.totals {
+                            let _ = totals.insert(key, entry_totals);
+                        }
                     }
-                    _ => tracing::warn!(?key, "ignoring unusable chunk summary"),
+                    _ => tracing::warn!(?key, "ignoring unusable chunk index entry"),
                 }
             }
-            summaries
+            (summaries, totals)
         };
         Ok(OpenedWorkbook {
             metadata,
             allocated_chunks,
             chunk_summaries,
+            chunk_totals,
         })
     }
 
@@ -213,14 +219,11 @@ impl RedbBackend {
             let value = if deleted {
                 None
             } else {
-                let summary = snapshot
-                    .data
-                    .summary()
-                    .map(encode_chunk_summary)
-                    .ok_or_else(|| {
-                        StorageError::Codec("non-empty chunk has no bounds".to_owned())
-                    })?;
-                Some((encode_chunk(shape, &snapshot.data)?, summary))
+                let summary = snapshot.data.summary().ok_or_else(|| {
+                    StorageError::Codec("non-empty chunk has no bounds".to_owned())
+                })?;
+                let entry = encode_chunk_index_entry(summary, &ChunkTotals::of(&snapshot.data))?;
+                Some((encode_chunk(shape, &snapshot.data)?, entry))
             };
             prepared.push((encode_chunk_key(snapshot.key), value));
             acknowledgements.push(ChunkWriteAcknowledgement {

@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use spreadsheet_core::{ChunkKey, DecodedChunk};
+use spreadsheet_core::{ChunkKey, ChunkTotals, DecodedChunk};
 
 use crate::{
     ChunkWriteAcknowledgement, LoadResult, LoadedBatch, LoadedChunk, OpenResult, OpenedWorkbook,
@@ -89,6 +89,10 @@ impl MemoryStorage {
                                         .filter_map(|(key, chunk)| {
                                             chunk.summary().map(|summary| (*key, summary))
                                         })
+                                        .collect(),
+                                    chunk_totals: chunks
+                                        .iter()
+                                        .map(|(key, chunk)| (*key, ChunkTotals::of(chunk)))
                                         .collect(),
                                 }),
                             })));

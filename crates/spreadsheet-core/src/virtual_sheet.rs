@@ -467,18 +467,19 @@ impl VirtualSheet {
         }
     }
 
-    /// Installs per-column totals read from storage. Totals for unknown
-    /// chunks or columns outside the chunk shape are ignored.
+    /// Installs per-column totals read from storage, after the summaries.
+    /// Totals for unknown chunks, or that disagree with the chunk's summary,
+    /// are ignored: aggregates then load that chunk instead.
     pub fn install_chunk_totals(
         &mut self,
         totals: impl IntoIterator<Item = (ChunkKey, ChunkTotals)>,
     ) {
         for (key, totals) in totals {
-            let fits = totals
-                .columns()
-                .last()
-                .is_none_or(|(column, _)| *column < self.chunk_shape.columns);
-            if fits && self.directory.contains(&key) {
+            let consistent = self
+                .directory
+                .summary(&key)
+                .is_some_and(|summary| totals.is_consistent_with(&summary));
+            if consistent {
                 self.directory.set_totals(&key, Some(Arc::new(totals)));
             }
         }
@@ -2957,6 +2958,39 @@ mod tests {
         assert_eq!(aggregate.totals.min, Some(0.0));
         assert_eq!(aggregate.totals.max, Some(20_000.0));
         assert_eq!(sheet.cache_stats().in_flight_reads, 0, "nothing was loaded");
+    }
+
+    #[test]
+    fn reopened_sheets_aggregate_from_installed_totals() {
+        let mut data = DecodedChunk::default();
+        for row in [2_u32, 7] {
+            let _ = data.set_cell(
+                LocalCellPosition::new(row, 0),
+                Cell::new(CellValue::Number(f64::from(row))),
+            );
+        }
+        let summary = data.summary().expect("cells");
+        let key = ChunkKey::new(0, 0);
+        let region = CellRegion::new(0, 4096, 0, 1).expect("first chunk of A");
+        let reopen = |totals: crate::ChunkTotals| {
+            let mut sheet = VirtualSheet::opening(config(1024 * 1024));
+            sheet.install_opened(None, [key]).expect("opens");
+            sheet.install_chunk_summaries([(key, summary)]);
+            sheet.install_chunk_totals([(key, totals)]);
+            sheet.aggregate(region)
+        };
+
+        let stored = reopen(crate::ChunkTotals::of(&data));
+        assert!(stored.is_complete());
+        assert_eq!((stored.totals.cells, stored.totals.sum), (2, 9.0));
+
+        let mut other = DecodedChunk::default();
+        let _ = other.set_cell(
+            LocalCellPosition::new(0, 0),
+            Cell::new(CellValue::Number(1.0)),
+        );
+        let disagreeing = reopen(crate::ChunkTotals::of(&other));
+        assert_eq!(disagreeing.missing, [key], "bad totals are not trusted");
     }
 
     #[test]
