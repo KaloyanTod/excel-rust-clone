@@ -15,6 +15,7 @@ use spreadsheet_storage::{
 use crate::{
     backoff::Backoff,
     history::{Change, Direction, History, Transaction},
+    stats::{Coverage, SelectionStats},
 };
 
 /// Chunks the reclaimer may clean per [`WorkbookSession::poll`].
@@ -168,6 +169,20 @@ pub struct WorkbookSession {
     geometry_changed: bool,
     reclaim_busy: bool,
     status: String,
+    selection_stats: Option<SelectionStats>,
+    stats_key: Option<StatsKey>,
+    /// Chunks pinned so loading selection totals can finish.
+    stats_pins: Vec<ChunkKey>,
+    loads_completed: u64,
+}
+
+/// The selection, sheet revision and load count cached selection totals
+/// were computed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatsKey {
+    region: CellRegion,
+    revision: u64,
+    loads: u64,
 }
 
 impl WorkbookSession {
@@ -201,6 +216,10 @@ impl WorkbookSession {
             geometry_changed: false,
             reclaim_busy: false,
             status: "Opening workbook...".to_owned(),
+            selection_stats: None,
+            stats_key: None,
+            stats_pins: Vec::new(),
+            loads_completed: 0,
             config,
         }
     }
@@ -283,6 +302,82 @@ impl WorkbookSession {
     #[must_use]
     pub const fn ready_to_exit(&self) -> bool {
         self.close_requested && matches!(self.close, CloseStage::Stopped)
+    }
+
+    /// Count, sum and average of the selection, for the status bar; `None`
+    /// for a single cell.
+    ///
+    /// The result is cached until the selection, the data or the set of
+    /// loaded chunks changes. Clean chunks the selection covers fully count
+    /// from their stored totals; the chunks it still needs are pinned and
+    /// requested, and the result reports [`Coverage::Loading`] until they
+    /// arrive.
+    pub fn selection_stats(&mut self) -> Option<SelectionStats> {
+        if !self.sheet.is_open() || self.selection.is_single() {
+            self.set_stats_pins(Vec::new());
+            self.stats_key = None;
+            self.selection_stats = None;
+            return None;
+        }
+        let key = StatsKey {
+            region: self.selection.range(),
+            revision: self.sheet.revision(),
+            loads: self.loads_completed,
+        };
+        let fresh = self.stats_key.is_some_and(|cached| {
+            cached.region == key.region
+                && cached.revision == key.revision
+                // Loads do not change complete totals.
+                && (cached.loads == key.loads
+                    || self
+                        .selection_stats
+                        .is_some_and(|stats| stats.coverage == Coverage::Complete))
+        });
+        if fresh {
+            return self.selection_stats;
+        }
+        let aggregate = self.sheet.aggregate(key.region);
+        let coverage = if aggregate.is_complete() {
+            Coverage::Complete
+        } else if self
+            .sheet
+            .first_unreadable(aggregate.missing.iter().copied())
+            .is_some()
+        {
+            Coverage::Partial
+        } else {
+            Coverage::Loading
+        };
+        let pins = if coverage == Coverage::Loading {
+            aggregate
+                .needed()
+                .take(self.config.max_range_chunks)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let request = !pins.is_empty();
+        self.set_stats_pins(pins);
+        if request && let Some(visible) = self.planned_region {
+            self.plan_visible_region(visible);
+        }
+        self.stats_key = Some(key);
+        self.selection_stats = Some(SelectionStats {
+            totals: aggregate.totals,
+            coverage,
+        });
+        self.selection_stats
+    }
+
+    /// Pins `pins` before releasing the previous pins, so a chunk in both
+    /// sets is never evictable in between.
+    fn set_stats_pins(&mut self, pins: Vec<ChunkKey>) {
+        for key in &pins {
+            self.sheet.pin_chunk(*key);
+        }
+        for key in std::mem::replace(&mut self.stats_pins, pins) {
+            self.sheet.unpin_chunk(key);
+        }
     }
 
     /// Takes the cell the view should scroll to, if one was requested.
@@ -466,6 +561,7 @@ impl WorkbookSession {
                 }
                 self.sheet
                     .complete_load(request_id, view_epoch, batch.chunks);
+                self.loads_completed = self.loads_completed.wrapping_add(1);
                 self.load_backoff.reset();
                 self.resume_pending();
                 self.sync_buffer();

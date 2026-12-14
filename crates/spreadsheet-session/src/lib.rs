@@ -10,8 +10,10 @@
 mod backoff;
 mod history;
 mod session;
+mod stats;
 
 pub use session::{CloseState, EditSession, EditTarget, SessionConfig, WorkbookSession};
+pub use stats::{Coverage, SelectionStats};
 
 #[cfg(test)]
 mod tests;

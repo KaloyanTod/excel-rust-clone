@@ -538,6 +538,10 @@ impl SpreadsheetApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let totals = self
+            .session
+            .selection_stats()
+            .and_then(|stats| stats.status_text());
         let stats = self.session.sheet().cache_stats();
         ui.horizontal(|ui| {
             ui.label(self.session.status());
@@ -558,6 +562,10 @@ impl SpreadsheetApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("{:.0}%", self.rendering.zoom() * 100.0));
+                if let Some(totals) = totals {
+                    ui.separator();
+                    ui.label(totals);
+                }
                 if self.session.sheet().has_pending_writeback() {
                     ui.separator();
                     ui.label("Unsaved changes");

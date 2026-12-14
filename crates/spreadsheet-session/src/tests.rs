@@ -14,7 +14,7 @@ use spreadsheet_storage::{
     StorageEvent, StoragePort, StorageSubmitError, UnreadableChunk, WriteResult,
 };
 
-use crate::{CloseState, EditTarget, SessionConfig, WorkbookSession};
+use crate::{CloseState, Coverage, EditTarget, SessionConfig, WorkbookSession};
 
 #[derive(Clone, Default)]
 struct Recorder {
@@ -794,4 +794,82 @@ fn typed_booleans_and_errors_are_stored_as_values() {
     );
     session.select(A1);
     assert_eq!(session.edit_buffer(), "TRUE");
+}
+
+#[test]
+fn selection_stats_count_sum_and_average_like_the_excel_status_bar() {
+    let (mut session, _recorder, now) = open(&[]);
+    type_into(&mut session, CellPosition::new(0, 0), "1");
+    type_into(&mut session, CellPosition::new(1, 0), "2");
+    type_into(&mut session, CellPosition::new(2, 0), "label");
+    type_into(&mut session, CellPosition::new(3, 0), "TRUE");
+    session.select(A1);
+    session.poll(now);
+    assert_eq!(session.selection_stats(), None, "one cell shows nothing");
+
+    session.extend_selection_to(CellPosition::new(4, 0));
+    session.poll(now);
+    let stats = session.selection_stats().expect("a range has stats");
+    assert_eq!(stats.coverage, Coverage::Complete);
+    assert_eq!(
+        stats.status_text().as_deref(),
+        Some("Average: 1.5    Count: 4    Sum: 3")
+    );
+
+    // Edits invalidate the cached totals.
+    session.begin_edit(EditTarget::Cell, Some("10".to_owned()));
+    assert!(session.commit_edit(false));
+    session.select(A1);
+    session.extend_selection_to(CellPosition::new(4, 0));
+    session.poll(now);
+    let stats = session.selection_stats().expect("stats");
+    assert_eq!(stats.totals.sum, 12.0);
+}
+
+#[test]
+fn selection_stats_load_the_stored_chunks_they_need() {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    let far = CellPosition::new(1_000_000, 0);
+    session.plan_visible_region(visible(far));
+    let _ = recorder.take();
+
+    session.select(A1);
+    session.extend_selection_to(CellPosition::new(9, 0));
+    session.poll(now);
+    let stats = session.selection_stats().expect("stats");
+    assert_eq!(
+        stats.coverage,
+        Coverage::Loading,
+        "the chunk is not loaded yet"
+    );
+    let requests = load_requests(&recorder.take());
+    let (request_id, view_epoch, keys) = requests.last().expect("the chunk is requested").clone();
+    assert!(keys.contains(&key), "{keys:?}");
+
+    let mut data = DecodedChunk::default();
+    for row in 0..3 {
+        let _ = data.set_cell(
+            LocalCellPosition::new(row, 0),
+            Cell::new(CellValue::Number(f64::from(row) + 1.0)),
+        );
+    }
+    session.handle_storage_event(
+        loaded(
+            request_id,
+            view_epoch,
+            Ok(LoadedBatch {
+                chunks: vec![LoadedChunk {
+                    key,
+                    data: Some(Arc::new(data)),
+                }],
+                unreadable: Vec::new(),
+            }),
+        ),
+        now,
+    );
+    session.poll(now);
+    let stats = session.selection_stats().expect("stats");
+    assert_eq!(stats.coverage, Coverage::Complete);
+    assert_eq!((stats.totals.cells, stats.totals.sum), (3, 6.0));
 }
