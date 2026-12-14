@@ -13,3 +13,8 @@ Before reading files broadly:
 
 Use ordinary file search or grep only when the graph cannot answer the question.
 Always specify the current project when multiple repositories are indexed.
+
+## Current work
+
+Before starting, read `docs/NEXT_SESSION.md`: it describes the project state, the user's goals,
+the next stage, and how to build, test, run and commit.
