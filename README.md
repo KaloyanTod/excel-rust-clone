@@ -73,8 +73,26 @@ cargo test --workspace --all-targets
 - Ctrl/Cmd plus wheel and the View menu change spreadsheet zoom without scaling application chrome.
 - Drag row or column separators to resize; Escape restores the size from the start of the drag.
 
-Numbers display with up to 15 significant digits (`0.1 + 0.2` shows `0.3`) and align right; text
-aligns left and spills into empty neighbors; a number that does not fit its column shows `###`.
+## Cell values
+
+Input is typed the way Excel types it:
+
+| Typed | Stored as | Shown |
+|---|---|---|
+| `12.5`, `-3`, `1e6` | number | right-aligned, up to 15 significant digits (`0.1 + 0.2` shows `0.3`); `###` when it does not fit |
+| `true`, `FALSE` (any case) | boolean | `TRUE` / `FALSE`, centered |
+| `#n/a`, `#DIV/0!` and the other error literals | error | the literal, centered |
+| `'123` (leading apostrophe) | the text `123`; the apostrophe is not stored | left-aligned |
+| anything else | text | left-aligned, spilling into empty neighbors |
+
+Editing a text cell that would otherwise read as another type puts the apostrophe back, so
+committing it unchanged keeps it text.
+
+Selecting two or more values shows `Average`, `Count` and `Sum` in the status bar, as Excel does.
+Count includes every non-empty cell; Average and Sum use only numbers. Stored chunks that the
+selection covers fully are counted from their stored totals without being loaded; only chunks at
+its edges, or with unsaved edits, are read cell by cell. While those load, the status bar says it is
+calculating.
 
 ## Persistence
 
@@ -87,6 +105,20 @@ aligns left and spills into empty neighbors; a number that does not fit its colu
   it is never treated as empty or overwritten, and edits that touch it are refused.
 - Closing freezes edits, writes every dirty generation, issues a durability barrier, and stops the
   worker before the window closes. A failed close-time write cancels the close and keeps the data.
+
+## Storage format
+
+A workbook is one redb file with three tables:
+
+- `metadata`: chunk shape, row and column maps, sizes, the active cell.
+- `chunks`: one LZ4-compressed postcard record per edited chunk (4096 rows × 64 columns). Since
+  chunk schema 2 the cells are stored by column: the rows present, packed numbers, a bit set for
+  booleans, error codes, and one text palette per chunk so a repeated string is stored once.
+  Schema 1 chunks (one record per cell) still load.
+- `chunk_index`: per chunk, where its data is and, per column, the count of cells, count of numbers,
+  sum (compensated), minimum and maximum. It is written in the same transaction as the chunk and
+  read in full when the workbook opens. Version 1 entries (bounds only) still load; their chunks
+  are read when a total is needed.
 
 ## Rows, columns and data bounds
 
@@ -128,8 +160,8 @@ See [Renderer controller API](docs/renderer-controller.md) for the frame lifecyc
 
 ## Current scope
 
-The application has one worksheet, plain text and number cells, fixed visual styling, and minimal
-chrome. Formulas and a calculation engine, cell types beyond text and numbers, formatting
-persistence, charts, multiple worksheets, and import/export are not implemented yet; see the
+The application has one worksheet with number, text, boolean and error cells, fixed visual
+styling, and minimal chrome. Formulas and a calculation engine, formatting persistence, charts,
+multiple worksheets, and import/export are not implemented yet; see the
 [chunked calculation design](docs/superpowers/specs/2026-12-14-chunked-calculation-design.md)
 for the plan.

@@ -12,6 +12,8 @@ the [README](../README.md). Together they replace the conversation that produced
   the working set around the viewport, and the app saves state, never a history of actions.
 - **Do not propose keeping the whole workbook in memory.** The user rejected that explicitly.
 - Rows and columns must insert and delete exactly like Excel. This is done (stage 1).
+- Cells are typed like Excel (numbers, text, booleans, errors) and chunks carry per-column totals.
+  This is done (stage 2).
 - Cells hold plain values and derived values: formulas, and data pulled from external sources.
 - The user agreed to approach A: a dedicated engine thread will own the workbook (stage 3).
 - The user wants solutions, not lists of problems. When there are choices, pick one, say why in a
@@ -23,92 +25,85 @@ the [README](../README.md). Together they replace the conversation that produced
 
 Branch `claude/cool-gates-82jgds`, pushed. Latest commits:
 
+- stage 2, in four commits: typed values, chunk totals and aggregates, columnar chunks
+  (`ea263d6`); totals stored in the chunk index (`dea771b`); selection totals in the status bar
+  (`d8dcb05`); docs.
 - `04a59d0` stage 1: permanent row/column IDs, data bounds, Excel-style insert/delete.
 - `fe63d46` the design document for all five stages.
 
-161 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean.
+191 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean.
 
 ### Crates
 
 | Crate | Owns |
 |---|---|
-| `spreadsheet-core` | Cells, chunks, `VirtualSheet` (cache, dirty state, load/write plans), `AxisMap`, `Selection`, chunk summaries. No UI or GPU code. |
-| `spreadsheet-storage` | Codecs (metadata schema 2, chunk schema 1, chunk summaries), redb backend on a worker thread, in-memory backend for tests. |
-| `spreadsheet-session` | `WorkbookSession`: selection, editing, pending interactions, undo/redo, debounced writeback, retry backoff, close protocol, reclaimer. No GUI code. |
+| `spreadsheet-core` | Cells and value typing, chunks, `VirtualSheet` (cache, dirty state, load/write plans, aggregates), `AxisMap`, `Selection`, chunk summaries and totals. No UI or GPU code. |
+| `spreadsheet-storage` | Codecs (metadata schema 2, chunk schema 2 with schema 1 decode, chunk index entries v2 with v1 decode), redb backend on a worker thread, in-memory backend for tests. |
+| `spreadsheet-session` | `WorkbookSession`: selection, editing, pending interactions, undo/redo, debounced writeback, retry backoff, close protocol, reclaimer, selection totals. No GUI code. |
 | `spreadsheet-renderer` | Viewport, zoom, hit testing, painting the grid with egui shapes. |
 | `desktop-app` | Thin eframe shell: input → session commands, storage events → session, painting via renderer. |
 
-### Key types (stage 1)
+### Key types
+
+Stage 1:
 
 - `CellPosition` is a visible position, valid below `SHEET_ROWS`/`SHEET_COLUMNS` (`2^62`).
   `CellId` is a storage address made of row and column IDs. Never mix them.
 - `AxisMap` (`core/src/axis.rs`): runs mapping visible index → ID. Fresh IDs start at `2^62`.
   Insert/delete cost `O(runs)`; lookups `O(log runs)`.
-- `ChunkDirectory` maps `ChunkKey` → `ChunkSummary` (cell count and local rectangle) in key order.
-  Summaries may be loose after clears and become exact on load and on writeback.
+- `ChunkDirectory` maps `ChunkKey` → summary (cell count and local rectangle) and optional
+  `Arc<ChunkTotals>`, in key order. Summaries may be loose after clears and become exact on load
+  and on writeback.
 - `VirtualSheet::{insert, delete, apply_axis, release_detached, reclaim_step, content_end}`.
   Deleted IDs stay stored, pinned by undo history, until released; then the reclaimer clears them.
 - Session history entries are `Change::Cells` or `Change::Structure(StructureEdit)`. Evicting or
   clearing history releases detached ranges.
-- Storage writes each chunk's summary into the `chunk_index` table in the same transaction as the
-  chunk and returns them in `OpenedWorkbook::chunk_summaries` (installed with
-  `VirtualSheet::install_chunk_summaries`). `StorageEvent::Opened` is boxed.
 
-## Next: stage 2, cell types and columnar chunks
+Stage 2:
 
-Goal: values beyond text and numbers, a compact on-disk chunk format, and per-column totals in
-each chunk summary so stage 4 can sum huge ranges without loading them.
+- `CellValue::{Number, Text, Bool, Error(ErrorKind)}`; `parse_editor_input`, `display_text`,
+  `input_text` (adds the apostrophe back). `ErrorKind::code` is the on-disk code: never renumber.
+- `ChunkTotals` (`core/src/aggregate.rs`), `ColumnTotals`, `NeumaierSum`, `RangeTotals`,
+  `RangeAggregate { totals, missing, scanned }` with `needed()`.
+  `ChunkTotals::is_consistent_with(summary)` guards stored totals.
+- `VirtualSheet::aggregate(region)` and `install_chunk_totals` (call after
+  `install_chunk_summaries`).
+- Storage: `encode_chunk_index_entry` / `decode_chunk_index_entry` → `ChunkIndexEntry`;
+  `OpenedWorkbook::{chunk_summaries, chunk_totals}`. Chunk schema 2 lives in `codec.rs`
+  (`PersistedChunkV2`, `ColumnSectionV2`).
+- Session: `selection_stats(&mut self) -> Option<SelectionStats>` with `Coverage::{Complete,
+  Loading, Partial}`; `SelectionStats::status_text` formats the status bar.
 
-Decisions already made (do not reopen them):
+## Next: stage 3, the engine thread
 
-1. **Value types:** add `Bool` and `Error(ErrorKind)` to `CellValue`. The error kinds are
-   `#DIV/0!`, `#N/A`, `#NAME?`, `#NULL!`, `#NUM!`, `#REF!`, `#VALUE!`, `#SPILL!`, `#CALC!` and
-   `#CYCLE!`.
-2. **Typing rules (Excel):**
-   - `TRUE`/`FALSE` (any case) become booleans;
-   - typed error literals become errors;
-   - a leading apostrophe forces text and is not stored;
-   - when editing a text cell that would otherwise parse as a number, boolean or error, show the
-     apostrophe again (derived at display time, so no extra flag is stored).
-3. **Chunk schema 2 (on disk):** one section per used column, holding:
-   - the sorted local rows present;
-   - packed `f64` numbers;
-   - a bit set for booleans;
-   - small codes for errors;
-   - a chunk-wide text palette (each distinct string stored once, cells hold indices).
+Follow "Stage 3 specification" in the design document. Its decisions are made; do not reopen
+them:
 
-   Keep the LZ4 frame and the size guard. Decode schema 1 forever; write schema 2 from now on.
-4. **In memory, keep `DecodedChunk` as it is** (a hash map). Move to columnar memory only if
-   profiling shows a need.
-5. **Per-column totals:** extend `ChunkSummary` (summary version 2) with, per used column, the
-   count of populated cells, numeric count, sum, min and max.
-   - Use compensated (Neumaier) summation.
-   - Compute them when the chunk is encoded, the same moment the exact rectangle is computed.
-   - Non-resident chunks are always clean, so their stored totals are exact. Resident chunks
-     compute totals from data.
-   - Summary version 1 entries decode with no totals; treat them as unknown and load the chunk if
-     a total is needed.
-6. Expose a core API that answers count/sum/min/max for a visible rectangle. It uses stored totals
-   for chunks fully inside the rectangle and scans resident or loaded chunks at the edges. Whole
-   chunks that are not resident must never be loaded just to be summed.
+- a new `spreadsheet-engine` crate whose `Engine` is a synchronous struct, run on a thread by
+  `spawn_engine`;
+- cell edits address `CellId`s, and structural and range commands carry a `geometry_version`;
+- the screen keeps a `ViewCache` (chunks shared by `Arc`, a geometry snapshot, and an optimistic
+  overlay keyed by `CellId`) that implements `SheetView`;
+- the migration order given there.
 
 Tests to write first (watch each fail):
 
-- parsing: booleans, error literals, apostrophe text, `nan`/`inf` still text;
-- display/edit text for each type, including the apostrophe rule;
-- codec: schema 2 round trip for every type; schema 1 still decodes; equal chunks encode to
-  identical bytes; corrupt sections are typed corruption; the size guard still runs before
-  allocation;
-- summary version 2 round trip; version 1 decodes without totals;
-- totals stay exact through edit → writeback → reopen;
-- a rectangle sum over many non-resident chunks reads only summaries (assert no load is
-  planned), and matches a brute-force sum after loading everything.
-
-Then update the renderer: booleans centered, errors centered; numbers stay right-aligned.
+- every existing session test, ported to drive `Engine` directly (same behavior, same status
+  words);
+- `ViewCache`: an optimistic edit shows at once, survives an insert above it (same `CellId`, new
+  visible row), clears on acknowledgement, and reverts on rejection; a randomized model test that
+  interleaves edits, acknowledgements, rejections and geometry snapshots;
+- an edit whose `CellId` was deleted before the engine saw it is rejected and reported;
+- a structural command with a stale `geometry_version` is refused and changes nothing;
+- an aggregate over unloaded chunks answers `Loading`, then `Complete` after the engine loads them,
+  while the screen thread only sends the request and shows the answers;
+- the engine thread with redb: type, view updates, acknowledgement, close, reopen;
+- the screen thread never touches storage or `VirtualSheet`: enforce it by giving
+  `spreadsheet-session` no dependency on `spreadsheet-storage`, and by having it hold only a
+  `ViewCache`.
 
 ## Later stages (see the design document)
 
-3. Engine thread owns the workbook; the screen keeps a read-only view cache and sends commands.
 4. Formula language, dependency index stored on disk (range-level, a filled-down formula is one
    entry), out-of-date marks saved with edits, scheduler that recalculates visible cells first.
    Formula references use row/column IDs. Add referenced IDs to `content_end` so inserts past the
@@ -183,6 +178,15 @@ DISPLAY=:99 EXCEL_RUST_WORKBOOK=/tmp/w.redb target/debug/desktop-app &
 
 ## Pitfalls met so far
 
+- Randomized tests need more than one cache size. With a tiny cache, chunks are evicted before
+  they can go stale; with a roomy one, chunks stay resident after writeback and become
+  clean-then-dirty with old totals. The aggregate model test runs both, and only the roomy run
+  caught a planted "trust stored totals of dirty chunks" bug.
+- A caller of `aggregate` must pin `needed()`, not only `missing`; otherwise loading the missing
+  chunks can evict the scanned ones and the next attempt is incomplete again.
+- Clippy 1.97 flags `x % n == 0` (`manual_is_multiple_of`) and long boxed closure types
+  (`type_complexity`; use a local `type` alias in tests).
+- `postcard::to_extend` needs the `use-std` feature, which is off; use `to_allocvec`.
 - The codebase-memory MCP named in `AGENTS.md` was not connected in cloud sessions. If it is
   missing, read files directly.
 - Scripted text replacement: rustfmt reflows import lists, so read the current text before
