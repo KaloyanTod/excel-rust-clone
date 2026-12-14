@@ -22,6 +22,9 @@
 //!   a persistent storage failure cannot become a hot request loop.
 //! - Selection is view state. Only a lazily persisted restore point is kept
 //!   here, and moving it never schedules a write by itself.
+//! - Public methods take visible positions; chunks, cells and custom sizes are
+//!   keyed by permanent row and column IDs. Inserting or deleting rows or
+//!   columns rewrites only the [`AxisMap`]s, never stored chunks.
 //! - Coordinate math is checked or saturating and never wraps.
 
 use std::{
@@ -32,8 +35,9 @@ use std::{
 use lru::LruCache;
 
 use crate::{
-    Cell, CellPosition, CellRegion, CellValue, ChunkDirectory, ChunkKey, ChunkShape, DecodedChunk,
-    DimensionAxis, SheetDimensions, SheetError, SheetView,
+    AxisLayout, AxisMap, Cell, CellId, CellPosition, CellRegion, CellValue, ChunkDirectory,
+    ChunkKey, ChunkShape, ChunkSummary, DecodedChunk, DimensionAxis, IdRange, LocalCellPosition,
+    SHEET_COLUMNS, SHEET_ROWS, SheetDimensions, SheetError, SheetView,
 };
 
 /// Correlates a model plan with one storage completion.
@@ -46,7 +50,6 @@ const DEFAULT_MAX_ESTIMATED_DECODED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_READ_BATCH_KEYS: usize = 256;
 const MAX_WRITE_BATCH_CHUNKS: usize = 64;
 const MAX_IN_FLIGHT_READ_BATCHES: usize = 4;
-const LAST_CELL_INDEX: u64 = u64::MAX - 1;
 
 /// Byte and prefetch policy for decoded chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +145,51 @@ pub struct WorkbookMetadataSnapshot {
     pub populated_cell_count: u64,
     pub default_row_height: f32,
     pub default_column_width: f32,
+    /// Custom row heights keyed by row ID.
     pub row_height_overrides: Vec<(u64, f32)>,
+    /// Custom column widths keyed by column ID.
     pub column_width_overrides: Vec<(u64, f32)>,
+    /// Visible row ↔ row ID map.
+    pub row_layout: AxisLayout,
+    /// Visible column ↔ column ID map.
+    pub column_layout: AxisLayout,
+    /// Deleted row IDs whose stored cells await reclamation.
+    pub detached_rows: Vec<IdRange>,
+    /// Deleted column IDs whose stored cells await reclamation.
+    pub detached_columns: Vec<IdRange>,
+}
+
+/// An insert or delete applied to one axis, with what undo and redo need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructureEdit {
+    pub axis: DimensionAxis,
+    /// The map before the edit; apply it to undo.
+    pub before: AxisMap,
+    /// The map after the edit; apply it together with `detached` to redo.
+    pub after: AxisMap,
+    /// IDs the edit removed from the axis. Their cells stay stored, pinned,
+    /// until [`VirtualSheet::release_detached`] lets the reclaimer clear them.
+    pub detached: Vec<IdRange>,
+}
+
+/// Result of one [`VirtualSheet::reclaim_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimStep {
+    /// No released detached rows or columns hold stored cells.
+    Idle,
+    /// One chunk was cleaned or skipped; call again.
+    Progress,
+    /// The next chunk to clean is pinned and must load first.
+    Waiting(ChunkKey),
+}
+
+#[derive(Debug, Clone)]
+struct Detached {
+    axis: DimensionAxis,
+    range: IdRange,
+    pinned: bool,
+    /// Last chunk the reclaimer finished, in key order.
+    cursor: Option<ChunkKey>,
 }
 
 /// One immutable chunk generation handed to a storage worker.
@@ -256,6 +302,10 @@ pub struct VirtualSheet {
     pending_writes: HashMap<RequestId, PendingWrite>,
     restore_point: CellPosition,
     persisted_restore_point: CellPosition,
+    rows: AxisMap,
+    columns: AxisMap,
+    detached: Vec<Detached>,
+    reclaim_pin: Option<ChunkKey>,
     dimensions: SheetDimensions,
     populated_cell_count: u64,
     metadata_generation: u64,
@@ -301,6 +351,10 @@ impl VirtualSheet {
             pending_writes: HashMap::new(),
             restore_point: CellPosition::default(),
             persisted_restore_point: CellPosition::default(),
+            rows: AxisMap::identity(SHEET_ROWS),
+            columns: AxisMap::identity(SHEET_COLUMNS),
+            detached: Vec::new(),
+            reclaim_pin: None,
             dimensions: SheetDimensions::default(),
             populated_cell_count: 0,
             metadata_generation: 0,
@@ -318,11 +372,17 @@ impl VirtualSheet {
     }
 
     /// Installs metadata and the key-only directory returned by storage open.
+    ///
+    /// Chunks start with conservative whole-chunk summaries; call
+    /// [`Self::install_chunk_summaries`] with any stored summaries.
     pub fn install_opened(
         &mut self,
         metadata: Option<WorkbookMetadataSnapshot>,
         allocated_chunks: impl IntoIterator<Item = ChunkKey>,
     ) -> Result<(), SheetError> {
+        let mut rows = AxisMap::identity(SHEET_ROWS);
+        let mut columns = AxisMap::identity(SHEET_COLUMNS);
+        let mut detached = Vec::new();
         let (shape, restore_point, populated_cell_count, dimensions) = match metadata {
             Some(snapshot) => {
                 let shape =
@@ -336,6 +396,21 @@ impl VirtualSheet {
                     snapshot.row_height_overrides,
                     snapshot.column_width_overrides,
                 )?;
+                rows = AxisMap::from_layout(SHEET_ROWS, snapshot.row_layout)?;
+                columns = AxisMap::from_layout(SHEET_COLUMNS, snapshot.column_layout)?;
+                for (axis, ranges) in [
+                    (DimensionAxis::Row, snapshot.detached_rows),
+                    (DimensionAxis::Column, snapshot.detached_columns),
+                ] {
+                    detached.extend(ranges.into_iter().filter(|range| range.len > 0).map(
+                        |range| Detached {
+                            axis,
+                            range,
+                            pinned: false,
+                            cursor: None,
+                        },
+                    ));
+                }
                 (
                     shape,
                     snapshot.active_cell,
@@ -355,7 +430,11 @@ impl VirtualSheet {
         self.persisted_restore_point = restore_point;
         self.populated_cell_count = populated_cell_count;
         self.dimensions = dimensions;
-        self.directory = ChunkDirectory::from_keys(allocated_chunks);
+        self.rows = rows;
+        self.columns = columns;
+        self.detached = detached;
+        self.reclaim_pin = None;
+        self.directory = ChunkDirectory::from_keys(allocated_chunks, shape);
         self.cache.clear();
         self.resident_bytes = 0;
         self.pinned_keys.clear();
@@ -374,9 +453,43 @@ impl VirtualSheet {
         Ok(())
     }
 
+    /// Replaces conservative summaries with ones read from storage.
+    /// Summaries for unknown chunks or outside the chunk shape are ignored.
+    pub fn install_chunk_summaries(
+        &mut self,
+        summaries: impl IntoIterator<Item = (ChunkKey, ChunkSummary)>,
+    ) {
+        for (key, summary) in summaries {
+            if self.directory.contains(&key) && summary.fits(self.chunk_shape) {
+                self.directory.set_summary(key, summary);
+            }
+        }
+    }
+
     #[must_use]
     pub const fn chunk_shape(&self) -> ChunkShape {
         self.chunk_shape
+    }
+
+    /// Returns the visible ↔ ID map of one axis.
+    #[must_use]
+    pub const fn axis_map(&self, axis: DimensionAxis) -> &AxisMap {
+        match axis {
+            DimensionAxis::Row => &self.rows,
+            DimensionAxis::Column => &self.columns,
+        }
+    }
+
+    /// Returns the chunk storing the cell shown at `position`.
+    #[must_use]
+    pub fn chunk_key_of(&self, position: CellPosition) -> Option<ChunkKey> {
+        self.locate(position).map(|(key, _)| key)
+    }
+
+    fn locate(&self, position: CellPosition) -> Option<(ChunkKey, LocalCellPosition)> {
+        let row = self.rows.id_of(position.row)?;
+        let column = self.columns.id_of(position.column)?;
+        Some(self.chunk_shape.address(CellId::new(row, column)))
     }
 
     #[must_use]
@@ -419,25 +532,25 @@ impl VirtualSheet {
     /// persisted on close.
     pub fn set_restore_point(&mut self, position: CellPosition) {
         self.restore_point = CellPosition::new(
-            position.row.min(LAST_CELL_INDEX),
-            position.column.min(LAST_CELL_INDEX),
+            position.row.min(SHEET_ROWS - 1),
+            position.column.min(SHEET_COLUMNS - 1),
         );
     }
 
     /// Pins the chunk needed by an in-progress editor or deferred interaction.
     /// Pins are reference counted; release each with [`Self::unpin_cell`].
     pub fn pin_cell(&mut self, position: CellPosition) -> Result<(), SheetError> {
-        if !position.is_valid() {
-            return Err(SheetError::CoordinateOverflow);
-        }
-        self.pin_chunk(self.chunk_shape.address(position).0);
+        let key = self
+            .chunk_key_of(position)
+            .ok_or(SheetError::CoordinateOverflow)?;
+        self.pin_chunk(key);
         Ok(())
     }
 
     /// Releases one pin taken by [`Self::pin_cell`].
     pub fn unpin_cell(&mut self, position: CellPosition) {
-        if position.is_valid() {
-            self.unpin_chunk(self.chunk_shape.address(position).0);
+        if let Some(key) = self.chunk_key_of(position) {
+            self.unpin_chunk(key);
         }
     }
 
@@ -468,7 +581,9 @@ impl VirtualSheet {
         if self.open_state == OpenState::Opening {
             return CellAvailability::WorkbookOpening;
         }
-        let (key, local) = self.chunk_shape.address(position);
+        let Some((key, local)) = self.locate(position) else {
+            return CellAvailability::Ready(None);
+        };
         if let Some(entry) = self.cache.peek(&key) {
             CellAvailability::Ready(entry.data.cell(local))
         } else if self.unreadable.contains(&key) {
@@ -487,7 +602,9 @@ impl VirtualSheet {
         cell: Cell,
     ) -> Result<MutationOutcome, SheetError> {
         self.ensure_mutable(position)?;
-        let (key, local) = self.chunk_shape.address(position);
+        let (key, local) = self
+            .locate(position)
+            .ok_or(SheetError::CoordinateOverflow)?;
         self.ensure_resident_for_mutation(key)?;
         let entry = self.ensure_entry(key);
         let generation = entry
@@ -503,7 +620,9 @@ impl VirtualSheet {
                 .checked_add(1)
                 .ok_or(SheetError::CoordinateOverflow)?;
         }
-        self.directory.insert(key);
+        if population_changed || !self.directory.contains(&key) {
+            self.directory.include(key, local);
+        }
         self.dirty_keys.insert(key);
         self.document_changed();
         self.finish_entry_mutation(key);
@@ -521,7 +640,9 @@ impl VirtualSheet {
     /// Clears a cell without materializing a confirmed-empty chunk.
     pub fn clear_cell(&mut self, position: CellPosition) -> Result<MutationOutcome, SheetError> {
         self.ensure_mutable(position)?;
-        let (key, local) = self.chunk_shape.address(position);
+        let (key, local) = self
+            .locate(position)
+            .ok_or(SheetError::CoordinateOverflow)?;
         self.ensure_resident_for_mutation(key)?;
         let Some(entry) = self.cache.get_mut(&key) else {
             return Ok(MutationOutcome {
@@ -546,6 +667,7 @@ impl VirtualSheet {
             .ok_or(SheetError::CoordinateOverflow)?;
         let generation = entry.generation;
         self.populated_cell_count = self.populated_cell_count.saturating_sub(1);
+        self.directory.note_cleared(&key);
         self.dirty_keys.insert(key);
         self.document_changed();
         self.finish_entry_mutation(key);
@@ -581,8 +703,7 @@ impl VirtualSheet {
         self.keys_requiring_load(
             positions
                 .into_iter()
-                .filter(|position| position.is_valid())
-                .map(|position| self.chunk_shape.address(position).0),
+                .filter_map(|position| self.chunk_key_of(position)),
         )
     }
 
@@ -621,7 +742,9 @@ impl VirtualSheet {
             if !change.position.is_valid() {
                 return Err(SheetError::CoordinateOverflow);
             }
-            let key = self.chunk_shape.address(change.position).0;
+            let key = self
+                .chunk_key_of(change.position)
+                .ok_or(SheetError::CoordinateOverflow)?;
             self.ensure_resident_for_mutation(key)?;
             keys.push(key);
         }
@@ -660,35 +783,25 @@ impl VirtualSheet {
         Ok(inverse)
     }
 
-    /// Lists allocated chunks intersecting `region`, sorted by key.
-    ///
-    /// Huge regions are answered from the sparse directory instead of walking
-    /// the chunk grid, so the cost is bounded by populated data.
+    /// Lists allocated chunks storing cells of the visible `region`, sorted
+    /// by key. The cost is bounded by stored chunks, not by region size.
     #[must_use]
     pub fn allocated_chunks_in(&self, region: CellRegion) -> Vec<ChunkKey> {
-        if !region.is_valid() || region.is_empty() {
-            return Vec::new();
+        let mut keys = Vec::new();
+        for bounds in self.region_chunk_bounds(region) {
+            keys.extend(
+                self.directory
+                    .row_band(bounds.start_row, bounds.end_row)
+                    .map(|(key, _)| *key)
+                    .filter(|key| bounds.contains(*key)),
+            );
         }
-        let bounds = chunk_bounds(self.chunk_shape, region);
-        let grid_size = u128::from(bounds.end_row - bounds.start_row + 1)
-            * u128::from(bounds.end_column - bounds.start_column + 1);
-        let mut keys = if grid_size <= self.directory.len() as u128 {
-            collect_keys(bounds, usize::MAX)
-                .into_iter()
-                .filter(|key| self.directory.contains(key))
-                .collect::<Vec<_>>()
-        } else {
-            self.directory
-                .iter()
-                .copied()
-                .filter(|key| bounds.contains(*key))
-                .collect::<Vec<_>>()
-        };
         keys.sort_unstable();
+        keys.dedup();
         keys
     }
 
-    /// Lists populated positions inside `region`, sorted row-major.
+    /// Lists populated visible positions inside `region`, sorted row-major.
     ///
     /// Every allocated chunk intersecting the region must be resident.
     pub fn populated_cells_in(&self, region: CellRegion) -> Result<Vec<CellPosition>, SheetError> {
@@ -701,10 +814,17 @@ impl VirtualSheet {
                 return Err(SheetError::ChunkNotReady(key));
             };
             for (local, _) in entry.data.iter() {
-                if let Ok(position) = self.chunk_shape.global_position(key, *local)
-                    && region.contains(position)
-                {
-                    positions.push(position);
+                let Ok(id) = self.chunk_shape.global_id(key, *local) else {
+                    continue;
+                };
+                if let (Some(row), Some(column)) = (
+                    self.rows.visible_of(id.row),
+                    self.columns.visible_of(id.column),
+                ) {
+                    let position = CellPosition::new(row, column);
+                    if region.contains(position) {
+                        positions.push(position);
+                    }
                 }
             }
         }
@@ -714,13 +834,11 @@ impl VirtualSheet {
 
     pub fn set_row_height(&mut self, row: u64, size: f32) -> Result<bool, SheetError> {
         self.ensure_open()?;
-        if row == u64::MAX {
-            return Err(SheetError::CoordinateOverflow);
-        }
+        let id = self.rows.id_of(row).ok_or(SheetError::CoordinateOverflow)?;
         let changed = self
             .dimensions
             .rows_mut()
-            .set(DimensionAxis::Row, row, size)?;
+            .set(DimensionAxis::Row, id, size)?;
         self.dimensions_changed(changed)
     }
 
@@ -735,13 +853,14 @@ impl VirtualSheet {
 
     pub fn set_column_width(&mut self, column: u64, size: f32) -> Result<bool, SheetError> {
         self.ensure_open()?;
-        if column == u64::MAX {
-            return Err(SheetError::CoordinateOverflow);
-        }
+        let id = self
+            .columns
+            .id_of(column)
+            .ok_or(SheetError::CoordinateOverflow)?;
         let changed = self
             .dimensions
             .columns_mut()
-            .set(DimensionAxis::Column, column, size)?;
+            .set(DimensionAxis::Column, id, size)?;
         self.dimensions_changed(changed)
     }
 
@@ -776,23 +895,33 @@ impl VirtualSheet {
             return (stats, None);
         }
 
-        let visible = chunk_bounds(self.chunk_shape, region);
-        let visible_keys = collect_keys(visible, usize::MAX);
+        let visible_bounds = self.region_chunk_bounds(region);
+        let mut visible_keys = Vec::new();
+        for bounds in &visible_bounds {
+            visible_keys.extend(collect_keys(*bounds, usize::MAX));
+        }
         self.pinned_keys = visible_keys.iter().copied().collect();
         let margin = u64::from(self.cache_config.prefetch_chunk_margin);
         let maximum = self.chunk_shape.maximum_key();
-        let expanded = ChunkBounds {
-            start_row: visible.start_row.saturating_sub(margin),
-            end_row: visible
-                .end_row
-                .saturating_add(margin)
-                .min(maximum.row_block),
-            start_column: visible.start_column.saturating_sub(margin),
-            end_column: visible
-                .end_column
-                .saturating_add(margin)
-                .min(maximum.column_block),
-        };
+        let mut prefetch_keys = Vec::new();
+        for visible in &visible_bounds {
+            let expanded = ChunkBounds {
+                start_row: visible.start_row.saturating_sub(margin),
+                end_row: visible
+                    .end_row
+                    .saturating_add(margin)
+                    .min(maximum.row_block),
+                start_column: visible.start_column.saturating_sub(margin),
+                end_column: visible
+                    .end_column
+                    .saturating_add(margin)
+                    .min(maximum.column_block),
+            };
+            prefetch_keys.extend(collect_keys(
+                expanded,
+                MAX_READ_BATCH_KEYS.saturating_mul(4),
+            ));
+        }
 
         let mut keys = self.interaction_pins.keys().copied().collect::<Vec<_>>();
         keys.sort_unstable();
@@ -802,7 +931,7 @@ impl VirtualSheet {
                 keys.push(key);
             }
         }
-        for key in collect_keys(expanded, MAX_READ_BATCH_KEYS.saturating_mul(4)) {
+        for key in prefetch_keys {
             if seen.insert(key) {
                 keys.push(key);
             }
@@ -890,7 +1019,9 @@ impl VirtualSheet {
             }
             match loaded.data {
                 Some(data) if !data.is_empty() => {
-                    self.directory.insert(loaded.key);
+                    if let Some(summary) = data.summary() {
+                        self.directory.set_summary(loaded.key, summary);
+                    }
                     self.insert_clean_entry_arc(loaded.key, data);
                 }
                 Some(_) | None => {
@@ -972,6 +1103,12 @@ impl VirtualSheet {
                 });
             }
         }
+        // Writing a chunk costs a full encode anyway; tighten its bounds too.
+        for snapshot in &chunks {
+            if let Some(summary) = snapshot.data.summary() {
+                self.directory.set_summary(snapshot.key, summary);
+            }
+        }
         let metadata_generation = if self.metadata_generation != self.persisted_metadata_generation
             && self.metadata_write_in_flight.is_none()
         {
@@ -1022,8 +1159,10 @@ impl VirtualSheet {
                     if entry.data.is_empty() {
                         remove_directory = true;
                         empty_entries.push(key);
-                    } else {
-                        self.directory.insert(key);
+                    } else if !self.directory.contains(&key)
+                        && let Some(summary) = entry.data.summary()
+                    {
+                        self.directory.set_summary(key, summary);
                     }
                 }
             }
@@ -1172,7 +1311,7 @@ impl VirtualSheet {
             for snapshot in checkpoint.chunks {
                 self.remove_entry(snapshot.key);
                 let estimated_bytes = snapshot.data.estimated_decoded_bytes();
-                let is_empty = snapshot.data.is_empty();
+                let summary = snapshot.data.summary();
                 self.resident_bytes = self.resident_bytes.saturating_add(estimated_bytes);
                 self.cache.put(
                     snapshot.key,
@@ -1185,10 +1324,11 @@ impl VirtualSheet {
                     },
                 );
                 self.dirty_keys.insert(snapshot.key);
-                if is_empty {
-                    self.directory.remove(&snapshot.key);
-                } else {
-                    self.directory.insert(snapshot.key);
+                match summary {
+                    Some(summary) => self.directory.set_summary(snapshot.key, summary),
+                    None => {
+                        self.directory.remove(&snapshot.key);
+                    }
                 }
             }
             if let Some(generation) = checkpoint.metadata_generation {
@@ -1233,7 +1373,19 @@ impl VirtualSheet {
                 .iter()
                 .map(|(index, size)| (*index, *size))
                 .collect(),
+            row_layout: self.rows.layout(),
+            column_layout: self.columns.layout(),
+            detached_rows: self.detached_ranges(DimensionAxis::Row),
+            detached_columns: self.detached_ranges(DimensionAxis::Column),
         }
+    }
+
+    fn detached_ranges(&self, axis: DimensionAxis) -> Vec<IdRange> {
+        self.detached
+            .iter()
+            .filter(|detached| detached.axis == axis)
+            .map(|detached| detached.range)
+            .collect()
     }
 
     #[must_use]
@@ -1249,6 +1401,376 @@ impl VirtualSheet {
             in_flight_writes: self.pending_writes.len(),
             unreadable_chunks: self.unreadable.len(),
         }
+    }
+
+    // ----- Structure: insert, delete, undo, reclamation ------------------
+
+    /// Returns one past the last visible index on `axis` holding cell data or
+    /// a custom size. Derived from chunk summaries; never loads a chunk.
+    #[must_use]
+    pub fn content_end(&self, axis: DimensionAxis) -> u64 {
+        let rows_per_chunk = u64::from(self.chunk_shape.rows);
+        let columns_per_chunk = u64::from(self.chunk_shape.columns);
+        let mut end = 0_u64;
+        for (key, summary) in self.directory.iter() {
+            if summary.cells == 0 {
+                continue;
+            }
+            let row_base = key.row_block.saturating_mul(rows_per_chunk);
+            let column_base = key.column_block.saturating_mul(columns_per_chunk);
+            let row_last = self.rows.last_visible_in(
+                row_base.saturating_add(u64::from(summary.first_row)),
+                row_base.saturating_add(u64::from(summary.last_row)),
+            );
+            let column_last = self.columns.last_visible_in(
+                column_base.saturating_add(u64::from(summary.first_column)),
+                column_base.saturating_add(u64::from(summary.last_column)),
+            );
+            let (own, other) = match axis {
+                DimensionAxis::Row => (row_last, column_last),
+                DimensionAxis::Column => (column_last, row_last),
+            };
+            if let (Some(last), Some(_)) = (own, other) {
+                end = end.max(last.saturating_add(1));
+            }
+        }
+        let (map, overrides) = match axis {
+            DimensionAxis::Row => (&self.rows, self.dimensions.rows().overrides()),
+            DimensionAxis::Column => (&self.columns, self.dimensions.columns().overrides()),
+        };
+        for id in overrides.keys() {
+            if let Some(visible) = map.visible_of(*id) {
+                end = end.max(visible.saturating_add(1));
+            }
+        }
+        end
+    }
+
+    /// Inserts `count` empty rows or columns at visible index `at`.
+    ///
+    /// Returns `Ok(None)` when nothing at or after `at` has content, so the
+    /// map stays unfragmented. Refuses an insert that would push content
+    /// past the end of the sheet.
+    pub fn insert(
+        &mut self,
+        axis: DimensionAxis,
+        at: u64,
+        count: u64,
+    ) -> Result<Option<StructureEdit>, SheetError> {
+        self.ensure_open()?;
+        let limit = self.axis_map(axis).limit();
+        if count == 0 {
+            return Ok(None);
+        }
+        if at >= limit || count > limit - at {
+            return Err(SheetError::AxisRangeOutOfBounds { at, count });
+        }
+        let end = self.content_end(axis);
+        if at >= end {
+            return Ok(None);
+        }
+        if count > limit - end {
+            return Err(SheetError::ContentWouldLeaveSheet { axis });
+        }
+        let before = self.axis_map(axis).clone();
+        // The IDs pushed off the end hold no content (checked above).
+        let _pushed_off = self.axis_map_mut(axis).insert(at, count)?;
+        let after = self.axis_map(axis).clone();
+        self.structure_changed();
+        Ok(Some(StructureEdit {
+            axis,
+            before,
+            after,
+            detached: Vec::new(),
+        }))
+    }
+
+    /// Deletes `count` rows or columns at visible index `at`.
+    ///
+    /// The range is clamped to the content end, so deleting empty space past
+    /// the data is a no-op (`Ok(None)`). Deleted IDs keep their stored cells,
+    /// pinned for undo, until released.
+    pub fn delete(
+        &mut self,
+        axis: DimensionAxis,
+        at: u64,
+        count: u64,
+    ) -> Result<Option<StructureEdit>, SheetError> {
+        self.ensure_open()?;
+        let limit = self.axis_map(axis).limit();
+        if count == 0 {
+            return Ok(None);
+        }
+        if at >= limit || count > limit - at {
+            return Err(SheetError::AxisRangeOutOfBounds { at, count });
+        }
+        let end = self.content_end(axis);
+        let effective = (at + count).min(end).saturating_sub(at);
+        if effective == 0 {
+            return Ok(None);
+        }
+        let before = self.axis_map(axis).clone();
+        let detached = self.axis_map_mut(axis).delete(at, effective)?;
+        let after = self.axis_map(axis).clone();
+        for range in &detached {
+            self.detached.push(Detached {
+                axis,
+                range: *range,
+                pinned: true,
+                cursor: None,
+            });
+        }
+        self.structure_changed();
+        Ok(Some(StructureEdit {
+            axis,
+            before,
+            after,
+            detached,
+        }))
+    }
+
+    /// Replaces an axis map, for undo and redo of a [`StructureEdit`].
+    ///
+    /// `detached` lists IDs the new map removes (a redone delete); they are
+    /// pinned again. Detached ranges the new map shows again are forgotten.
+    pub fn apply_axis(&mut self, axis: DimensionAxis, map: &AxisMap, detached: &[IdRange]) {
+        self.axis_map_mut(axis).restore(map);
+        for range in detached {
+            if !self
+                .detached
+                .iter()
+                .any(|known| known.axis == axis && known.range == *range)
+            {
+                self.detached.push(Detached {
+                    axis,
+                    range: *range,
+                    pinned: true,
+                    cursor: None,
+                });
+            }
+        }
+        let rows = &self.rows;
+        let columns = &self.columns;
+        self.detached.retain(|known| {
+            let map = match known.axis {
+                DimensionAxis::Row => rows,
+                DimensionAxis::Column => columns,
+            };
+            !map.is_mapped(known.range)
+        });
+        self.structure_changed();
+    }
+
+    /// Lets the reclaimer clear detached IDs that undo can no longer restore.
+    pub fn release_detached(&mut self, axis: DimensionAxis, ranges: &[IdRange]) {
+        for known in &mut self.detached {
+            if known.axis == axis && ranges.contains(&known.range) {
+                known.pinned = false;
+            }
+        }
+    }
+
+    /// Returns whether released detached rows or columns may still hold cells.
+    #[must_use]
+    pub fn has_reclaim_work(&self) -> bool {
+        self.open_state == OpenState::Open && self.detached.iter().any(|known| !known.pinned)
+    }
+
+    /// Clears stored cells of released detached rows or columns, one chunk
+    /// per call. A chunk that is not resident is pinned so the next
+    /// [`Self::plan_region`] requests it.
+    pub fn reclaim_step(&mut self) -> ReclaimStep {
+        if self.open_state != OpenState::Open {
+            return ReclaimStep::Idle;
+        }
+        loop {
+            let Some(index) = self.detached.iter().position(|known| !known.pinned) else {
+                return ReclaimStep::Idle;
+            };
+            let Detached {
+                axis,
+                range,
+                cursor,
+                ..
+            } = self.detached[index].clone();
+            let Some(key) = self.next_reclaim_key(axis, range, cursor) else {
+                let _ = self.detached.remove(index);
+                self.drop_detached_sizes(axis, range);
+                self.structure_changed();
+                continue;
+            };
+            if self.unreadable.contains(&key) {
+                self.detached[index].cursor = Some(key);
+                return ReclaimStep::Progress;
+            }
+            if !self.cache.contains(&key) {
+                if self.reclaim_pin != Some(key) {
+                    if let Some(previous) = self.reclaim_pin.take() {
+                        self.release_pin(previous);
+                    }
+                    self.pin_chunk(key);
+                    self.reclaim_pin = Some(key);
+                }
+                return ReclaimStep::Waiting(key);
+            }
+            self.clear_detached_cells(key, axis, range);
+            self.detached[index].cursor = Some(key);
+            if self.reclaim_pin == Some(key) {
+                self.reclaim_pin = None;
+                self.release_pin(key);
+            }
+            self.maintain_cache();
+            return ReclaimStep::Progress;
+        }
+    }
+
+    fn next_reclaim_key(
+        &self,
+        axis: DimensionAxis,
+        range: IdRange,
+        cursor: Option<ChunkKey>,
+    ) -> Option<ChunkKey> {
+        let rows_per_chunk = u64::from(self.chunk_shape.rows);
+        let columns_per_chunk = u64::from(self.chunk_shape.columns);
+        let after_cursor = |key: &ChunkKey| cursor.is_none_or(|done| *key > done);
+        let overlaps = |key: &ChunkKey, summary: &ChunkSummary| match axis {
+            DimensionAxis::Row => {
+                let base = key.row_block.saturating_mul(rows_per_chunk);
+                range.overlaps(
+                    base.saturating_add(u64::from(summary.first_row)),
+                    base.saturating_add(u64::from(summary.last_row)),
+                )
+            }
+            DimensionAxis::Column => {
+                let base = key.column_block.saturating_mul(columns_per_chunk);
+                range.overlaps(
+                    base.saturating_add(u64::from(summary.first_column)),
+                    base.saturating_add(u64::from(summary.last_column)),
+                )
+            }
+        };
+        match axis {
+            DimensionAxis::Row => self
+                .directory
+                .row_band(range.first / rows_per_chunk, range.last() / rows_per_chunk)
+                .find(|(key, summary)| after_cursor(key) && overlaps(key, summary))
+                .map(|(key, _)| *key),
+            DimensionAxis::Column => self
+                .directory
+                .iter()
+                .find(|(key, summary)| after_cursor(key) && overlaps(key, summary))
+                .map(|(key, _)| *key),
+        }
+    }
+
+    fn clear_detached_cells(&mut self, key: ChunkKey, axis: DimensionAxis, range: IdRange) {
+        let shape = self.chunk_shape;
+        let Some(entry) = self.cache.peek(&key) else {
+            return;
+        };
+        let map = self.axis_map(axis);
+        let doomed = entry
+            .data
+            .iter()
+            .filter_map(|(local, _)| {
+                let id = shape.global_id(key, *local).ok()?;
+                let own = match axis {
+                    DimensionAxis::Row => id.row,
+                    DimensionAxis::Column => id.column,
+                };
+                (range.contains(own) && map.visible_of(own).is_none()).then_some(*local)
+            })
+            .collect::<Vec<_>>();
+        if doomed.is_empty() {
+            return;
+        }
+        let Some(entry) = self.cache.peek_mut(&key) else {
+            return;
+        };
+        let data = Arc::make_mut(&mut entry.data);
+        let removed = doomed
+            .iter()
+            .filter(|local| data.clear_cell(**local).is_some())
+            .count() as u64;
+        entry.generation = entry.generation.saturating_add(1);
+        let summary = entry.data.summary();
+        self.populated_cell_count = self.populated_cell_count.saturating_sub(removed);
+        match summary {
+            Some(summary) => self.directory.set_summary(key, summary),
+            None => {
+                if let Some(mut empty) = self.directory.summary(&key) {
+                    empty.cells = 0;
+                    self.directory.set_summary(key, empty);
+                }
+            }
+        }
+        self.dirty_keys.insert(key);
+        self.finish_entry_mutation(key);
+        self.structure_changed();
+    }
+
+    fn drop_detached_sizes(&mut self, axis: DimensionAxis, range: IdRange) {
+        let sizes = match axis {
+            DimensionAxis::Row => self.dimensions.rows_mut(),
+            DimensionAxis::Column => self.dimensions.columns_mut(),
+        };
+        let ids = sizes
+            .overrides()
+            .range(range.first..=range.last())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            let _ = sizes.reset(id);
+        }
+    }
+
+    fn axis_map_mut(&mut self, axis: DimensionAxis) -> &mut AxisMap {
+        match axis {
+            DimensionAxis::Row => &mut self.rows,
+            DimensionAxis::Column => &mut self.columns,
+        }
+    }
+
+    /// Records a document change that must reach storage through metadata.
+    fn structure_changed(&mut self) {
+        self.document_changed();
+        // Overflow would need 2^64 metadata changes in one session.
+        let _ = self.mark_metadata_dirty();
+    }
+
+    /// Chunk-key rectangles covering a visible region, one per pair of
+    /// row and column ID segments (a single rectangle on unedited axes).
+    fn region_chunk_bounds(&self, region: CellRegion) -> Vec<ChunkBounds> {
+        if !region.is_valid() || region.is_empty() {
+            return Vec::new();
+        }
+        let rows_per_chunk = u64::from(self.chunk_shape.rows);
+        let columns_per_chunk = u64::from(self.chunk_shape.columns);
+        let column_spans = self
+            .columns
+            .segments(region.start_column, region.end_column)
+            .into_iter()
+            .map(|segment| {
+                (
+                    segment.first_id / columns_per_chunk,
+                    (segment.first_id + (segment.len - 1)) / columns_per_chunk,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut bounds = Vec::new();
+        for segment in self.rows.segments(region.start_row, region.end_row) {
+            let start_row = segment.first_id / rows_per_chunk;
+            let end_row = (segment.first_id + (segment.len - 1)) / rows_per_chunk;
+            for &(start_column, end_column) in &column_spans {
+                bounds.push(ChunkBounds {
+                    start_row,
+                    end_row,
+                    start_column,
+                    end_column,
+                });
+            }
+        }
+        bounds
     }
 
     fn ensure_open(&self) -> Result<(), SheetError> {
@@ -1363,16 +1885,22 @@ impl Default for VirtualSheet {
 
 impl SheetView for VirtualSheet {
     fn cell(&self, position: CellPosition) -> Option<&Cell> {
-        let (key, local) = self.chunk_shape.address(position);
+        let (key, local) = self.locate(position)?;
         self.cache.peek(&key)?.data.cell(local)
     }
 
     fn row_height(&self, row: u64) -> f32 {
-        self.dimensions.row_height(row)
+        self.rows.id_of(row).map_or_else(
+            || self.dimensions.rows().default_size(),
+            |id| self.dimensions.row_height(id),
+        )
     }
 
     fn column_width(&self, column: u64) -> f32 {
-        self.dimensions.column_width(column)
+        self.columns.id_of(column).map_or_else(
+            || self.dimensions.columns().default_size(),
+            |id| self.dimensions.column_width(id),
+        )
     }
 }
 
@@ -1390,24 +1918,6 @@ impl ChunkBounds {
             && key.row_block <= self.end_row
             && key.column_block >= self.start_column
             && key.column_block <= self.end_column
-    }
-}
-
-fn chunk_bounds(shape: ChunkShape, region: CellRegion) -> ChunkBounds {
-    let first = shape
-        .address(CellPosition::new(region.start_row, region.start_column))
-        .0;
-    let last = shape
-        .address(CellPosition::new(
-            region.end_row.saturating_sub(1),
-            region.end_column.saturating_sub(1),
-        ))
-        .0;
-    ChunkBounds {
-        start_row: first.row_block,
-        end_row: last.row_block,
-        start_column: first.column_block,
-        end_column: last.column_block,
     }
 }
 
@@ -1439,10 +1949,21 @@ mod tests {
     use std::sync::Arc;
 
     use crate::{
-        CacheConfig, Cell, CellAvailability, CellChange, CellPosition, CellRegion, CellValue,
-        ChunkKey, ChunkShape, DecodedChunk, LoadedChunk, LocalCellPosition, SheetError, SheetView,
+        CacheConfig, Cell, CellAvailability, CellChange, CellId, CellPosition, CellRegion,
+        CellValue, ChunkKey, ChunkShape, ChunkSummary, DecodedChunk, DimensionAxis, IdRange,
+        LoadedChunk, LocalCellPosition, ReclaimStep, SHEET_ROWS, SheetError, SheetView,
         VirtualSheet,
     };
+
+    /// Chunk address of a visible position on a sheet that was never restructured.
+    fn address(position: CellPosition) -> (ChunkKey, LocalCellPosition) {
+        ChunkShape::default().address(CellId::new(position.row, position.column))
+    }
+
+    fn known(key: ChunkKey) -> ChunkSummary {
+        let _ = key;
+        ChunkSummary::single(LocalCellPosition::new(0, 0))
+    }
 
     fn config(bytes: usize) -> CacheConfig {
         CacheConfig {
@@ -1494,8 +2015,7 @@ mod tests {
     #[test]
     fn allocated_unloaded_chunk_is_deduplicated_and_cannot_be_edited() {
         let position = CellPosition::new(4096, 64);
-        let shape = ChunkShape::default();
-        let key = shape.address(position).0;
+        let key = address(position).0;
         let mut sheet = VirtualSheet::opening(config(1024 * 1024));
         sheet
             .install_opened(None, [key])
@@ -1539,7 +2059,7 @@ mod tests {
     #[test]
     fn deferred_interaction_requests_its_chunk_after_viewport_moves_away() {
         let pending_position = CellPosition::new(5_000_000, 0);
-        let key = ChunkShape::default().address(pending_position).0;
+        let key = address(pending_position).0;
         let mut sheet = VirtualSheet::opening(config(1024 * 1024));
         sheet.install_opened(None, [key]).expect("opens");
         sheet.pin_cell(pending_position).expect("interaction pin");
@@ -1589,7 +2109,7 @@ mod tests {
     #[test]
     fn navigating_away_unpins_and_evicts_a_stale_completion_normally() {
         let position = CellPosition::new(5_000_000, 70);
-        let (key, local) = ChunkShape::default().address(position);
+        let (key, local) = address(position);
         let mut sheet = VirtualSheet::opening(config(0));
         sheet.install_opened(None, [key]).expect("opens");
         let (_, plan) = sheet.plan_region(one_cell_region(position), 10);
@@ -1622,8 +2142,8 @@ mod tests {
         let mut sheet = VirtualSheet::new(config(bytes));
         let first_key = ChunkKey::new(0, 0);
         let second_key = ChunkKey::new(1, 0);
-        sheet.directory.insert(first_key);
-        sheet.directory.insert(second_key);
+        sheet.directory.set_summary(first_key, known(first_key));
+        sheet.directory.set_summary(second_key, known(second_key));
         sheet.insert_clean_entry_arc(first_key, Arc::new(first));
         let _ = sheet.plan_region(one_cell_region(CellPosition::new(0, 0)), 1);
         sheet.insert_clean_entry_arc(second_key, decoded(LocalCellPosition::new(0, 0), "second"));
@@ -1641,7 +2161,7 @@ mod tests {
     fn all_pinned_and_oversized_cache_maintenance_terminates_over_budget() {
         let mut sheet = VirtualSheet::new(config(0));
         for key in [ChunkKey::new(0, 0), ChunkKey::new(0, 1)] {
-            sheet.directory.insert(key);
+            sheet.directory.set_summary(key, known(key));
             sheet.insert_clean_entry_arc(key, decoded(LocalCellPosition::new(0, 0), "oversized"));
         }
         let region = CellRegion::new(0, 1, 0, 65).expect("two column chunks");
@@ -1657,7 +2177,7 @@ mod tests {
         let position = CellPosition::new(0, 0);
         let key = ChunkKey::new(0, 0);
         let mut sheet = VirtualSheet::new(config(0));
-        sheet.directory.insert(key);
+        sheet.directory.set_summary(key, known(key));
         sheet.insert_clean_entry_arc(key, decoded(LocalCellPosition::new(0, 0), "being edited"));
         sheet.pin_cell(position).expect("valid pin");
         let _ = sheet.plan_region(one_cell_region(CellPosition::new(5_000_000, 0)), 2);
@@ -1849,7 +2369,7 @@ mod tests {
         let position = CellPosition::new(0, 0);
         let key = ChunkKey::new(0, 0);
         let mut sheet = VirtualSheet::new(config(0));
-        sheet.directory.insert(key);
+        sheet.directory.set_summary(key, known(key));
         sheet.insert_clean_entry_arc(key, decoded(LocalCellPosition::new(0, 0), "shared"));
         sheet.pin_cell(position).expect("editor pin");
         sheet.pin_cell(position).expect("pending action pin");
@@ -1864,7 +2384,7 @@ mod tests {
     #[test]
     fn unreadable_chunk_is_quarantined_instead_of_treated_as_empty() {
         let position = CellPosition::new(5_000_000, 0);
-        let key = ChunkShape::default().address(position).0;
+        let key = address(position).0;
         let mut sheet = VirtualSheet::opening(config(1024 * 1024));
         sheet.install_opened(None, [key]).expect("opens");
         let (_, plan) = sheet.plan_region(one_cell_region(position), 1);
@@ -1910,7 +2430,7 @@ mod tests {
     fn batch_changes_apply_all_or_nothing() {
         let ready = CellPosition::new(0, 0);
         let loading = CellPosition::new(5_000_000, 0);
-        let loading_key = ChunkShape::default().address(loading).0;
+        let loading_key = address(loading).0;
         let mut sheet = VirtualSheet::opening(config(1024 * 1024));
         sheet.install_opened(None, [loading_key]).expect("opens");
         let changes = vec![
@@ -1934,10 +2454,7 @@ mod tests {
             1,
             [LoadedChunk {
                 key: loading_key,
-                data: Some(decoded(
-                    ChunkShape::default().address(loading).1,
-                    "persisted",
-                )),
+                data: Some(decoded(address(loading).1, "persisted")),
             }],
         );
         let inverse = sheet.apply_changes(&changes).expect("all chunks ready");
@@ -2040,5 +2557,230 @@ mod tests {
         assert_eq!(retry.chunks.len(), 1);
         assert!(retry.chunks[0].data.is_empty());
         assert!(retry.metadata.is_some());
+    }
+
+    fn clean_sheet_with(cells: &[(u64, u64, &str)]) -> VirtualSheet {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        for (row, column, value) in cells {
+            sheet
+                .commit_input(CellPosition::new(*row, *column), value)
+                .expect("edit");
+        }
+        while let Some(plan) = sheet.take_writeback_plan() {
+            sheet.acknowledge_write(plan.request_id);
+        }
+        sheet
+    }
+
+    fn at(row: u64, column: u64) -> CellPosition {
+        CellPosition::new(row, column)
+    }
+
+    #[test]
+    fn inserting_rows_shifts_cells_and_sizes_without_rewriting_chunks() {
+        let mut sheet = clean_sheet_with(&[(0, 0, "a"), (9, 0, "b")]);
+        sheet.set_row_height(9, 40.0).expect("height");
+        while let Some(plan) = sheet.take_writeback_plan() {
+            sheet.acknowledge_write(plan.request_id);
+        }
+
+        let edit = sheet
+            .insert(DimensionAxis::Row, 5, 3)
+            .expect("valid insert")
+            .expect("rows above content move");
+        assert_eq!(edit.axis, DimensionAxis::Row);
+        assert_eq!(sheet.cell(at(0, 0)), Some(&text("a")));
+        assert_eq!(sheet.cell(at(9, 0)), None);
+        assert_eq!(sheet.cell(at(12, 0)), Some(&text("b")));
+        assert_eq!(sheet.row_height(12), 40.0);
+        assert_eq!(sheet.row_height(9), crate::DEFAULT_ROW_HEIGHT);
+
+        let plan = sheet.take_writeback_plan().expect("the new map is saved");
+        assert!(plan.chunks.is_empty(), "no chunk is rewritten");
+        assert!(plan.metadata.is_some());
+    }
+
+    #[test]
+    fn inserting_past_the_content_changes_nothing() {
+        let mut sheet = clean_sheet_with(&[(0, 0, "a"), (3, 2, "b")]);
+        let revision = sheet.revision();
+        assert_eq!(sheet.insert(DimensionAxis::Row, 4, 10), Ok(None));
+        assert_eq!(sheet.insert(DimensionAxis::Column, 3, 1), Ok(None));
+        assert_eq!(sheet.revision(), revision);
+        assert!(sheet.take_writeback_plan().is_none());
+    }
+
+    #[test]
+    fn an_insert_that_would_push_content_off_the_sheet_is_refused() {
+        let mut sheet = clean_sheet_with(&[(SHEET_ROWS - 2, 0, "edge")]);
+        assert!(matches!(
+            sheet.insert(DimensionAxis::Row, 0, 5),
+            Err(SheetError::ContentWouldLeaveSheet {
+                axis: DimensionAxis::Row
+            })
+        ));
+        assert_eq!(sheet.cell(at(SHEET_ROWS - 2, 0)), Some(&text("edge")));
+    }
+
+    #[test]
+    fn deleting_rows_hides_cells_and_clamps_to_the_content() {
+        let mut sheet = clean_sheet_with(&[(0, 0, "a"), (2, 0, "c"), (4, 0, "e")]);
+        let edit = sheet
+            .delete(DimensionAxis::Row, 2, 2)
+            .expect("valid delete")
+            .expect("content moves up");
+        assert_eq!(edit.detached, [IdRange::new(2, 2)]);
+        assert_eq!(sheet.cell(at(2, 0)), Some(&text("e")));
+        assert_eq!(sheet.cell(at(4, 0)), None);
+
+        let edit = sheet
+            .delete(DimensionAxis::Row, 1, 1_000_000)
+            .expect("valid delete")
+            .expect("content moves up");
+        assert_eq!(edit.detached, [IdRange::new(1, 1), IdRange::new(4, 1)]);
+        assert_eq!(sheet.cell(at(0, 0)), Some(&text("a")));
+        assert_eq!(sheet.content_end(DimensionAxis::Row), 1);
+        assert_eq!(sheet.delete(DimensionAxis::Row, 5, 3), Ok(None));
+    }
+
+    #[test]
+    fn undoing_a_delete_restores_hidden_cells_and_cancels_reclamation() {
+        let mut sheet = clean_sheet_with(&[(0, 0, "a"), (1, 0, "b"), (2, 0, "c")]);
+        let edit = sheet
+            .delete(DimensionAxis::Row, 1, 1)
+            .expect("delete")
+            .expect("moves");
+        assert_eq!(sheet.cell(at(1, 0)), Some(&text("c")));
+        sheet.apply_axis(DimensionAxis::Row, &edit.before, &[]);
+        assert_eq!(sheet.cell(at(1, 0)), Some(&text("b")));
+        sheet.release_detached(DimensionAxis::Row, &edit.detached);
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Idle);
+
+        sheet.apply_axis(DimensionAxis::Row, &edit.after, &edit.detached);
+        assert_eq!(sheet.cell(at(1, 0)), Some(&text("c")));
+    }
+
+    #[test]
+    fn columns_shift_like_rows() {
+        let mut sheet = clean_sheet_with(&[(1, 1, "x")]);
+        sheet.set_column_width(1, 150.0).expect("width");
+        let _ = sheet
+            .insert(DimensionAxis::Column, 0, 2)
+            .expect("insert")
+            .expect("moves");
+        assert_eq!(sheet.cell(at(1, 3)), Some(&text("x")));
+        assert_eq!(sheet.column_width(3), 150.0);
+        assert_eq!(sheet.content_end(DimensionAxis::Column), 4);
+    }
+
+    #[test]
+    fn released_detached_rows_are_reclaimed_one_chunk_at_a_time() {
+        let mut sheet = clean_sheet_with(&[(1, 0, "x"), (2, 0, "y"), (4, 1, "keep")]);
+        let edit = sheet
+            .delete(DimensionAxis::Row, 1, 2)
+            .expect("delete")
+            .expect("moves");
+        assert_eq!(sheet.populated_cell_count(), 3);
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Idle, "pinned by undo");
+
+        sheet.release_detached(DimensionAxis::Row, &edit.detached);
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Progress);
+        assert_eq!(sheet.populated_cell_count(), 1);
+        assert_eq!(sheet.cell(at(2, 1)), Some(&text("keep")));
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Idle);
+        let plan = sheet
+            .take_writeback_plan()
+            .expect("reclaimed chunk is saved");
+        assert_eq!(plan.chunks.len(), 1);
+        assert!(
+            plan.metadata
+                .expect("detached list changed")
+                .detached_rows
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reclamation_waits_for_unloaded_chunks() {
+        let position = at(5_000_000, 0);
+        let (key, local) = address(position);
+        let mut sheet = VirtualSheet::opening(config(1024 * 1024));
+        let mut metadata = VirtualSheet::new(config(0)).metadata_snapshot();
+        metadata.detached_rows = vec![IdRange::new(position.row, 1)];
+        metadata.row_layout = {
+            let mut map = crate::AxisMap::identity(SHEET_ROWS);
+            let _ = map.delete(position.row, 1).expect("delete");
+            map.layout()
+        };
+        sheet.install_opened(Some(metadata), [key]).expect("opens");
+
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Waiting(key));
+        let (_, plan) = sheet.plan_region(one_cell_region(at(0, 0)), 1);
+        let plan = plan.expect("the reclaimer's chunk is requested");
+        assert!(plan.keys.contains(&key));
+        sheet.complete_load(
+            plan.request_id,
+            1,
+            [LoadedChunk {
+                key,
+                data: Some(decoded(local, "detached")),
+            }],
+        );
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Progress);
+        assert_eq!(sheet.reclaim_step(), ReclaimStep::Idle);
+        assert!(sheet.has_pending_writeback());
+    }
+
+    #[test]
+    fn content_end_uses_chunk_summaries_through_the_maps() {
+        let mut sheet = clean_sheet_with(&[(100, 3, "far")]);
+        assert_eq!(sheet.content_end(DimensionAxis::Row), 101);
+        assert_eq!(sheet.content_end(DimensionAxis::Column), 4);
+        let _ = sheet
+            .delete(DimensionAxis::Row, 100, 1)
+            .expect("delete")
+            .expect("moves");
+        assert_eq!(sheet.content_end(DimensionAxis::Row), 0);
+    }
+
+    #[test]
+    fn unknown_chunk_summaries_start_conservative_and_become_exact() {
+        let (key, _) = address(at(0, 0));
+        let mut sheet = VirtualSheet::opening(config(1024 * 1024));
+        sheet.install_opened(None, [key]).expect("opens");
+        assert_eq!(sheet.content_end(DimensionAxis::Row), 4096);
+        sheet.install_chunk_summaries([(key, ChunkSummary::single(LocalCellPosition::new(2, 1)))]);
+        assert_eq!(sheet.content_end(DimensionAxis::Row), 3);
+        assert_eq!(sheet.content_end(DimensionAxis::Column), 2);
+    }
+
+    #[test]
+    fn restructured_maps_survive_a_reopen() {
+        let mut sheet = clean_sheet_with(&[(9, 0, "b")]);
+        let _ = sheet
+            .insert(DimensionAxis::Row, 0, 5)
+            .expect("insert")
+            .expect("moves");
+        let snapshot = sheet.metadata_snapshot();
+        let (key, local) = address(at(9, 0));
+
+        let mut reopened = VirtualSheet::opening(config(1024 * 1024));
+        reopened
+            .install_opened(Some(snapshot), [key])
+            .expect("valid metadata");
+        assert!(matches!(
+            reopened.availability(at(14, 0)),
+            CellAvailability::Loading(found) if found == key
+        ));
+        let (_, plan) = reopened.plan_region(one_cell_region(at(14, 0)), 1);
+        reopened.complete_load(
+            plan.expect("load").request_id,
+            1,
+            [LoadedChunk {
+                key,
+                data: Some(decoded(local, "b")),
+            }],
+        );
+        assert_eq!(reopened.cell(at(14, 0)), Some(&text("b")));
     }
 }

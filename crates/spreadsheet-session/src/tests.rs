@@ -7,7 +7,7 @@ use std::{
 
 use spreadsheet_core::{
     CacheConfig, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, LoadedChunk,
-    LocalCellPosition, SheetView,
+    LocalCellPosition, SHEET_ROWS, SheetView,
 };
 use spreadsheet_storage::{
     LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
@@ -60,12 +60,13 @@ fn open_with(
     let mut session = WorkbookSession::new(Box::new(recorder.clone()), config);
     let now = Instant::now();
     session.handle_storage_event(
-        StorageEvent::Opened(OpenResult {
+        StorageEvent::Opened(Box::new(OpenResult {
             result: Ok(OpenedWorkbook {
                 metadata: None,
                 allocated_chunks: allocated.iter().copied().collect(),
+                chunk_summaries: Default::default(),
             }),
-        }),
+        })),
         now,
     );
     (session, recorder, now)
@@ -485,12 +486,13 @@ fn reopening_restores_the_saved_selection() {
         spreadsheet_core::VirtualSheet::new(CacheConfig::default()).metadata_snapshot();
     metadata.active_cell = CellPosition::new(40, 3);
     session.handle_storage_event(
-        StorageEvent::Opened(OpenResult {
+        StorageEvent::Opened(Box::new(OpenResult {
             result: Ok(OpenedWorkbook {
                 metadata: Some(metadata),
                 allocated_chunks: Default::default(),
+                chunk_summaries: Default::default(),
             }),
-        }),
+        })),
         Instant::now(),
     );
     assert_eq!(session.active_cell(), CellPosition::new(40, 3));
@@ -534,9 +536,9 @@ fn a_failed_open_keeps_the_window_until_close_is_requested() {
     let mut session = WorkbookSession::new(Box::new(recorder.clone()), config());
     let now = Instant::now();
     session.handle_storage_event(
-        StorageEvent::Opened(OpenResult {
+        StorageEvent::Opened(Box::new(OpenResult {
             result: Err(StorageError::Open("permission denied".to_owned())),
-        }),
+        })),
         now,
     );
     assert!(session.status().contains("permission denied"));
@@ -644,4 +646,116 @@ fn an_edit_during_an_in_flight_write_is_written_after_the_acknowledgement() {
         chunks[0].data.cell(LocalCellPosition::new(0, 0)),
         Some(&text("two"))
     );
+}
+
+fn cell(session: &WorkbookSession, row: u64, column: u64) -> Option<&Cell> {
+    session.sheet().cell(CellPosition::new(row, column))
+}
+
+#[test]
+fn inserting_rows_moves_data_down_and_is_undoable() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "a");
+    type_into(&mut session, CellPosition::new(2, 0), "c");
+    session.select(CellPosition::new(1, 0));
+    let _ = session.take_geometry_changed();
+
+    session.insert_rows();
+    assert_eq!(cell(&session, 0, 0), Some(&text("a")));
+    assert_eq!(cell(&session, 2, 0), None);
+    assert_eq!(cell(&session, 3, 0), Some(&text("c")));
+    assert!(session.take_geometry_changed());
+    assert!(session.status().contains("Inserted 1 row"));
+
+    session.undo();
+    assert_eq!(cell(&session, 2, 0), Some(&text("c")));
+    session.redo();
+    assert_eq!(cell(&session, 3, 0), Some(&text("c")));
+}
+
+#[test]
+fn the_selection_height_sets_how_many_rows_are_inserted() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, CellPosition::new(2, 0), "c");
+    session.select(CellPosition::new(1, 0));
+    session.extend_selection_to(CellPosition::new(3, 4));
+    session.insert_rows();
+    assert_eq!(cell(&session, 5, 0), Some(&text("c")));
+    assert!(session.status().contains("Inserted 3 rows"));
+}
+
+#[test]
+fn deleting_columns_moves_data_left_and_is_undoable() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, CellPosition::new(0, 1), "b");
+    type_into(&mut session, CellPosition::new(0, 3), "d");
+    session.select(CellPosition::new(0, 2));
+    session.delete_columns();
+    assert_eq!(cell(&session, 0, 1), Some(&text("b")));
+    assert_eq!(cell(&session, 0, 2), Some(&text("d")));
+    session.undo();
+    assert_eq!(cell(&session, 0, 3), Some(&text("d")));
+}
+
+#[test]
+fn structural_and_cell_edits_undo_in_order() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, CellPosition::new(4, 0), "x");
+    session.select(A1);
+    session.insert_rows();
+    assert_eq!(cell(&session, 5, 0), Some(&text("x")));
+    type_into(&mut session, A1, "new");
+
+    session.undo();
+    assert_eq!(cell(&session, 0, 0), None);
+    session.undo();
+    assert_eq!(cell(&session, 4, 0), Some(&text("x")));
+    session.undo();
+    assert_eq!(cell(&session, 4, 0), None);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn an_insert_that_would_push_data_off_the_sheet_is_refused() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, CellPosition::new(SHEET_ROWS - 1, 0), "edge");
+    session.select(A1);
+    session.insert_rows();
+    assert!(session.status().contains("past the last row"));
+    assert_eq!(cell(&session, SHEET_ROWS - 1, 0), Some(&text("edge")));
+    assert!(session.can_undo(), "only the edit is in history");
+}
+
+#[test]
+fn deletes_that_leave_undo_history_are_reclaimed_in_the_background() {
+    let shallow = SessionConfig {
+        undo_depth: 1,
+        ..config()
+    };
+    let (mut session, _recorder, now) = open_with(shallow, &[]);
+    type_into(&mut session, CellPosition::new(1, 0), "doomed");
+    type_into(&mut session, CellPosition::new(5, 0), "kept");
+    session.select(CellPosition::new(1, 0));
+    session.delete_rows();
+    assert_eq!(
+        session.sheet().populated_cell_count(),
+        2,
+        "undo can still restore it"
+    );
+    session.poll(now);
+    assert_eq!(session.sheet().populated_cell_count(), 2);
+
+    type_into(
+        &mut session,
+        CellPosition::new(0, 3),
+        "evicts the delete from history",
+    );
+    session.poll(now);
+    assert_eq!(
+        session.sheet().populated_cell_count(),
+        2,
+        "doomed is gone, the new cell counts"
+    );
+    assert_eq!(cell(&session, 4, 0), Some(&text("kept")));
+    assert!(!session.sheet().has_reclaim_work());
 }

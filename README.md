@@ -7,8 +7,9 @@ application.
 ## Architecture
 
 - `spreadsheet-core` owns cells, sparse dimensions, chunk addressing, cache policy, streaming
-  plans, dirty state, stale-completion rules, selection, and atomic multi-cell change batches.
-  It has no UI or graphics dependencies.
+  plans, dirty state, stale-completion rules, selection, atomic multi-cell change batches, the
+  row and column maps (visible index ↔ permanent ID), and the data bounds index. It has no UI or
+  graphics dependencies.
 - `spreadsheet-storage` owns codecs and the worker-thread redb backend.
 - `spreadsheet-session` owns the workbook behavior that does not depend on a GUI toolkit:
   selection, editing and deferred interactions, undo/redo, debounced writeback, retry backoff,
@@ -59,6 +60,9 @@ cargo test --workspace --all-targets
 - Double-click, press F2, or type printable text to edit the active cell.
 - Enter commits an in-cell edit and moves down; Escape cancels.
 - Delete or Backspace clears every populated cell in the selection as one undoable step.
+- Ctrl/Cmd+Shift+= inserts as many rows as the selection is tall, above it; Ctrl/Cmd+- deletes
+  the selected rows. The Edit menu also inserts columns to the left and deletes columns. All four
+  are undoable.
 - Ctrl/Cmd+Z undoes; Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z redoes.
 - Ctrl/Cmd+S writes pending changes immediately instead of waiting for the debounce.
 - The formula bar edits the same session-owned buffer as the in-cell editor.
@@ -84,6 +88,27 @@ aligns left and spills into empty neighbors; a number that does not fit its colu
 - Closing freezes edits, writes every dirty generation, issues a durability barrier, and stops the
   worker before the window closes. A failed close-time write cancels the close and keeps the data.
 
+## Rows, columns and data bounds
+
+Rows and columns have permanent IDs. Chunks, cells and custom sizes are stored by ID, and one map
+per axis translates visible indices to IDs as runs. Inserting or deleting rows or columns edits
+only that map, so its cost depends on the number of runs, not on how much data sits below or to
+the right; no chunk is rewritten. Formulas (later) will reference IDs, so references follow their
+cells the way Excel's do.
+
+Each stored chunk keeps a summary of where its data is (cell count and the rectangle it covers),
+saved in its own table next to the chunks and loaded when the workbook opens. From these the
+sheet knows where content ends on each axis without loading anything:
+
+- inserting at or past the end of the content does nothing, so appending below the data never
+  fragments the map;
+- an insert that would push data past the last row or column (2^62) is refused, as in Excel;
+- deleting is clamped to the content, so deleting empty space is free.
+
+Deleted rows and columns keep their stored cells while undo can still restore them. Once undo
+history no longer reaches them (or after reopening), a background reclaimer loads the affected
+chunks one at a time and clears those cells.
+
 ## Rendering and streaming invariants
 
 1. The core crate imports no eframe, egui, winit, or wgpu APIs; the session crate imports no GUI
@@ -105,5 +130,6 @@ See [Renderer controller API](docs/renderer-controller.md) for the frame lifecyc
 
 The application has one worksheet, plain text and number cells, fixed visual styling, and minimal
 chrome. Formulas and a calculation engine, cell types beyond text and numbers, formatting
-persistence, row/column insertion, charts, multiple worksheets, and import/export are not
-implemented yet.
+persistence, charts, multiple worksheets, and import/export are not implemented yet; see the
+[chunked calculation design](docs/superpowers/specs/2026-12-14-chunked-calculation-design.md)
+for the plan.

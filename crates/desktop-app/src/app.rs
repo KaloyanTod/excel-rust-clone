@@ -45,6 +45,10 @@ impl SpreadsheetApp {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         cc.egui_ctx.set_theme(egui::Theme::Light);
+        // Ctrl+- and Ctrl++ belong to row deletion and insertion, as in
+        // Excel; spreadsheet zoom stays on Ctrl+wheel and the View menu.
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
         let (event_sender, storage_events) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
         let (storage, worker) = spawn_native_worker_for_path(workbook_path(), move |event| {
@@ -120,6 +124,8 @@ impl SpreadsheetApp {
             }
             Some(Navigation::Undo) => self.session.undo(),
             Some(Navigation::Redo) => self.session.redo(),
+            Some(Navigation::InsertRows) => self.session.insert_rows(),
+            Some(Navigation::DeleteRows) => self.session.delete_rows(),
             None => {}
         }
     }
@@ -484,6 +490,23 @@ impl SpreadsheetApp {
                     self.session.clear_selection();
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("Insert rows above    Ctrl+Shift+=").clicked() {
+                    self.session.insert_rows();
+                    ui.close();
+                }
+                if ui.button("Insert columns left").clicked() {
+                    self.session.insert_columns();
+                    ui.close();
+                }
+                if ui.button("Delete rows    Ctrl+-").clicked() {
+                    self.session.delete_rows();
+                    ui.close();
+                }
+                if ui.button("Delete columns").clicked() {
+                    self.session.delete_columns();
+                    ui.close();
+                }
             });
             ui.menu_button("View", |ui| {
                 for (label, zoom) in [("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0)] {
@@ -763,6 +786,15 @@ fn take_navigation(input: &mut egui::InputState, grid_has_focus: bool) -> Option
     if input.consume_key(Modifiers::COMMAND, Key::Z) {
         return Some(Navigation::Undo);
     }
+    // Excel: Ctrl++ (Ctrl+Shift+= on most layouts) inserts, Ctrl+- deletes.
+    if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals)
+        || input.consume_key(Modifiers::COMMAND, Key::Plus)
+    {
+        return Some(Navigation::InsertRows);
+    }
+    if input.consume_key(Modifiers::COMMAND, Key::Minus) {
+        return Some(Navigation::DeleteRows);
+    }
     for (key, rows, columns) in ARROWS {
         if input.consume_key(Modifiers::SHIFT, key) {
             return Some(Navigation::Move(rows, columns, true));
@@ -812,6 +844,8 @@ enum Navigation {
     Replace(String),
     Undo,
     Redo,
+    InsertRows,
+    DeleteRows,
 }
 
 fn cell_label(position: CellPosition) -> String {
@@ -932,6 +966,26 @@ mod tests {
         assert_eq!(
             navigate(egui::Key::Y, egui::Modifiers::COMMAND, false),
             Some(Navigation::Redo)
+        );
+    }
+
+    #[test]
+    fn excel_shortcuts_insert_and_delete_rows() {
+        assert_eq!(
+            navigate(
+                egui::Key::Equals,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                false
+            ),
+            Some(Navigation::InsertRows)
+        );
+        assert_eq!(
+            navigate(egui::Key::Plus, egui::Modifiers::COMMAND, false),
+            Some(Navigation::InsertRows)
+        );
+        assert_eq!(
+            navigate(egui::Key::Minus, egui::Modifiers::COMMAND, false),
+            Some(Navigation::DeleteRows)
         );
     }
 

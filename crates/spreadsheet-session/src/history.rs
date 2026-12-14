@@ -1,27 +1,28 @@
-//! Undo/redo stacks of applied cell transactions.
+//! Undo/redo stacks of applied transactions.
 
 use std::collections::VecDeque;
 
-use spreadsheet_core::{CellChange, Selection};
+use spreadsheet_core::{CellChange, Selection, StructureEdit};
 
-/// One user-level operation and the batch that reverses it.
+/// What a transaction changed.
+#[derive(Debug, Clone)]
+pub(crate) enum Change {
+    /// Cell values, with the batch that reverses them.
+    Cells {
+        forward: Vec<CellChange>,
+        inverse: Vec<CellChange>,
+    },
+    /// An inserted or deleted range of rows or columns.
+    Structure(StructureEdit),
+}
+
+/// One user-level operation.
 #[derive(Debug, Clone)]
 pub(crate) struct Transaction {
     pub(crate) label: &'static str,
-    pub(crate) forward: Vec<CellChange>,
-    pub(crate) inverse: Vec<CellChange>,
+    pub(crate) change: Change,
     /// Selection when the operation happened, restored by undo and redo.
     pub(crate) selection: Selection,
-}
-
-impl Transaction {
-    /// Returns the batch that moves the document in the given direction.
-    pub(crate) fn changes(&self, direction: Direction) -> &[CellChange] {
-        match direction {
-            Direction::Undo => &self.inverse,
-            Direction::Redo => &self.forward,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,17 +48,22 @@ impl History {
         }
     }
 
-    pub(crate) fn record(&mut self, transaction: Transaction) {
+    /// Records a transaction and returns the oldest ones that no longer fit.
+    /// Discarded redo entries are not returned: they are already undone.
+    pub(crate) fn record(&mut self, transaction: Transaction) -> Vec<Transaction> {
         self.redo.clear();
         self.undo.push_back(transaction);
+        let mut evicted = Vec::new();
         while self.undo.len() > self.depth {
-            let _ = self.undo.pop_front();
+            evicted.extend(self.undo.pop_front());
         }
+        evicted
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.undo.clear();
+    /// Forgets everything and returns the transactions undo could still apply.
+    pub(crate) fn clear(&mut self) -> Vec<Transaction> {
         self.redo.clear();
+        self.undo.drain(..).collect()
     }
 
     pub(crate) fn can(&self, direction: Direction) -> bool {

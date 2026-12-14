@@ -48,6 +48,26 @@ pub enum SheetError {
     #[error("chunk {0:?} could not be read and is read-only until the workbook is reopened")]
     ChunkUnreadable(ChunkKey),
 
+    /// An insert or delete range does not fit on the axis.
+    #[error("{count} rows or columns at index {at} do not fit on the sheet")]
+    AxisRangeOutOfBounds {
+        /// First visible index of the operation.
+        at: u64,
+        /// Number of indices inserted or deleted.
+        count: u64,
+    },
+
+    /// An insert would push content past the last row or column.
+    #[error("inserting here would push data past the last {axis} of the sheet")]
+    ContentWouldLeaveSheet {
+        /// The axis being inserted into.
+        axis: DimensionAxis,
+    },
+
+    /// Persisted row or column map is inconsistent.
+    #[error("invalid row or column map: {0}")]
+    InvalidAxisLayout(String),
+
     /// The workbook directory and metadata are not ready.
     #[error("workbook is not open")]
     WorkbookNotOpen,

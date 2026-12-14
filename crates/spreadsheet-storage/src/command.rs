@@ -1,8 +1,11 @@
 //! Commands and completion events shared by native and future browser stores.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
-use spreadsheet_core::{ChunkKey, ChunkWriteSnapshot};
+use spreadsheet_core::{ChunkKey, ChunkSummary, ChunkWriteSnapshot};
 
 use crate::StorageError;
 
@@ -40,8 +43,9 @@ pub enum StorageCommand {
 /// A completion emitted by a storage implementation.
 #[derive(Debug, Clone)]
 pub enum StorageEvent {
-    /// Completion of [`StorageCommand::Open`].
-    Opened(OpenResult),
+    /// Completion of [`StorageCommand::Open`]. Boxed: it carries the whole
+    /// directory and is far larger than the other events.
+    Opened(Box<OpenResult>),
     /// Completion of [`StorageCommand::LoadChunks`].
     ChunksLoaded(LoadResult),
     /// Completion of [`StorageCommand::WriteChunks`].
@@ -62,6 +66,9 @@ pub struct OpenedWorkbook {
     pub metadata: Option<WorkbookMetadataSnapshot>,
     /// Keys scanned from the sparse chunks table.
     pub allocated_chunks: HashSet<ChunkKey>,
+    /// Stored bounds of allocated chunks. Chunks written before summaries
+    /// existed are absent and start with conservative bounds.
+    pub chunk_summaries: HashMap<ChunkKey, ChunkSummary>,
 }
 
 /// Result of an open command.

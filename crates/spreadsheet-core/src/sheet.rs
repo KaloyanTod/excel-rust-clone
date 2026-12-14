@@ -172,14 +172,16 @@ mod tests {
     }
 
     #[test]
-    fn dimensions_use_u64_sparse_keys_and_validate_sizes() {
+    fn dimensions_reach_the_sheet_edge_and_validate_sizes() {
         let mut sheet = Sheet::new();
+        let last_column = crate::SHEET_COLUMNS - 1;
         sheet.set_row_height(5_000_000, 33.0).expect("valid height");
         sheet
-            .set_column_width(u64::MAX - 1, 144.0)
+            .set_column_width(last_column, 144.0)
             .expect("valid width");
         assert_eq!(sheet.row_height(5_000_000), 33.0);
-        assert_eq!(sheet.column_width(u64::MAX - 1), 144.0);
+        assert_eq!(sheet.column_width(last_column), 144.0);
+        assert!(sheet.set_column_width(last_column + 1, 144.0).is_err());
         assert!(sheet.set_row_height(1, f32::NAN).is_err());
     }
 

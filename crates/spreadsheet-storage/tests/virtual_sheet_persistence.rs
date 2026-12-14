@@ -1,8 +1,8 @@
 use std::{sync::mpsc, time::Duration};
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellAvailability, CellPosition, CellRegion, CellValue, SheetError,
-    SheetView, VirtualSheet,
+    CacheConfig, Cell, CellAvailability, CellPosition, CellRegion, CellValue, DimensionAxis,
+    SheetError, SheetView, VirtualSheet,
 };
 use spreadsheet_storage::{
     MemoryStorage, MemoryStorageOptions, StorageCommand, StorageEvent, StoragePort,
@@ -160,6 +160,90 @@ fn flush_failure_cancels_close_and_restores_dirty_snapshots() {
         events_rx.recv_timeout(EVENT_TIMEOUT),
         Ok(StorageEvent::WorkerStopped)
     ));
+}
+
+#[test]
+fn inserted_rows_and_exact_bounds_survive_a_reopen() {
+    let file = NamedTempFile::new().expect("temporary workbook path");
+    let path = file.path().to_path_buf();
+    let original = CellPosition::new(9, 2);
+    let shifted = CellPosition::new(14, 2);
+
+    let (events_tx, events_rx) = mpsc::channel();
+    let (storage, worker) = spawn_native_worker_for_path(&path, move |event| {
+        events_tx.send(event).expect("test receiver remains live");
+    })
+    .expect("worker starts");
+    let opened = match events_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::Opened(opened)) => opened.result.expect("new workbook opens"),
+        other => panic!("unexpected open event: {other:?}"),
+    };
+    let mut sheet = VirtualSheet::opening(CacheConfig::default());
+    sheet
+        .install_opened(opened.metadata, opened.allocated_chunks)
+        .expect("installs");
+    sheet.commit_input(original, "moves down").expect("edit");
+    let _ = sheet
+        .insert(DimensionAxis::Row, 0, 5)
+        .expect("insert")
+        .expect("content moves");
+    submit_all_writeback(&storage, &events_rx, &mut sheet);
+    storage
+        .submit(StorageCommand::Shutdown)
+        .expect("shutdown submits");
+    assert!(matches!(
+        events_rx.recv_timeout(EVENT_TIMEOUT),
+        Ok(StorageEvent::WorkerStopped)
+    ));
+    worker.join().expect("worker joins");
+
+    let (reopen_tx, reopen_rx) = mpsc::channel();
+    let (storage, worker) = spawn_native_worker_for_path(&path, move |event| {
+        reopen_tx.send(event).expect("reopen receiver remains live");
+    })
+    .expect("reopen worker starts");
+    let opened = match reopen_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::Opened(opened)) => opened.result.expect("workbook reopens"),
+        other => panic!("unexpected reopen event: {other:?}"),
+    };
+    assert_eq!(opened.chunk_summaries.len(), 1, "bounds were stored");
+    let mut reopened = VirtualSheet::opening(CacheConfig::default());
+    reopened
+        .install_opened(opened.metadata, opened.allocated_chunks)
+        .expect("installs");
+    reopened.install_chunk_summaries(opened.chunk_summaries);
+    assert_eq!(reopened.content_end(DimensionAxis::Row), shifted.row + 1);
+    assert_eq!(
+        reopened.content_end(DimensionAxis::Column),
+        shifted.column + 1
+    );
+
+    let (_, plan) = reopened.plan_region(CellRegion::single(shifted).expect("valid"), 1);
+    let plan = plan.expect("the shifted cell's chunk loads");
+    storage
+        .submit(StorageCommand::LoadChunks {
+            request_id: plan.request_id,
+            view_epoch: plan.view_epoch,
+            keys: plan.keys,
+        })
+        .expect("load submits");
+    match reopen_rx.recv_timeout(EVENT_TIMEOUT) {
+        Ok(StorageEvent::ChunksLoaded(result)) => reopened.complete_load(
+            result.request_id,
+            result.view_epoch,
+            result.result.expect("chunk loads").chunks,
+        ),
+        other => panic!("unexpected load event: {other:?}"),
+    }
+    assert!(matches!(
+        reopened.availability(shifted),
+        CellAvailability::Ready(Some(cell)) if *cell == Cell::new(CellValue::Text("moves down".to_owned()))
+    ));
+    assert_eq!(reopened.cell(original), None);
+    storage
+        .submit(StorageCommand::Shutdown)
+        .expect("shutdown submits");
+    worker.join().expect("worker joins");
 }
 
 fn submit_all_writeback(

@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use spreadsheet_core::{
     CacheConfig, Cell, CellAvailability, CellChange, CellPosition, CellRegion, CellValue, ChunkKey,
-    FlushId, RequestId, Selection, SheetError, VirtualSheet,
+    DimensionAxis, FlushId, ReclaimStep, RequestId, Selection, SheetError, StructureEdit,
+    VirtualSheet,
 };
 use spreadsheet_storage::{
     LoadedBatch, OpenedWorkbook, StorageCommand, StorageError, StorageEvent, StoragePort,
@@ -13,8 +14,20 @@ use spreadsheet_storage::{
 
 use crate::{
     backoff::Backoff,
-    history::{Direction, History, Transaction},
+    history::{Change, Direction, History, Transaction},
 };
+
+/// Chunks the reclaimer may clean per [`WorkbookSession::poll`].
+const RECLAIM_STEPS_PER_POLL: usize = 8;
+
+/// Delay between reclaimer batches while work remains.
+const RECLAIM_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restructure {
+    Insert,
+    Delete,
+}
 
 /// Timing, history, and safety limits for a session.
 #[derive(Debug, Clone)]
@@ -153,6 +166,7 @@ pub struct WorkbookSession {
     storage_disconnected: bool,
     reveal: Option<CellPosition>,
     geometry_changed: bool,
+    reclaim_busy: bool,
     status: String,
 }
 
@@ -185,6 +199,7 @@ impl WorkbookSession {
             storage_disconnected: false,
             reveal: None,
             geometry_changed: false,
+            reclaim_busy: false,
             status: "Opening workbook...".to_owned(),
             config,
         }
@@ -351,6 +366,7 @@ impl WorkbookSession {
         if self.save_requested && self.sheet.has_submittable_writeback() {
             let _ = self.urgent_since.get_or_insert(now);
         }
+        self.reclaim();
         if self.write_due_at().is_some_and(|due| due <= now) {
             self.submit_writeback();
         }
@@ -400,6 +416,7 @@ impl WorkbookSession {
             self.stop_worker();
             return;
         }
+        self.sheet.install_chunk_summaries(opened.chunk_summaries);
         self.seen_revision = self.sheet.revision();
         if is_new && !self.config.seed_new_workbook.is_empty() {
             let seed = self
@@ -634,12 +651,12 @@ impl WorkbookSession {
             .has_deferred_loads()
             .then(|| self.load_backoff.retry_at())
             .flatten();
-        let earliest = match (writes, loads) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(at), None) | (None, Some(at)) => Some(at),
-            (None, None) => None,
-        };
-        earliest.map(|at| at.saturating_duration_since(now))
+        let reclaim = self.reclaim_busy.then(|| now + RECLAIM_INTERVAL);
+        [writes, loads, reclaim]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(now))
     }
 
     fn stop_worker(&mut self) {
@@ -849,11 +866,20 @@ impl WorkbookSession {
         let Some(transaction) = self.history.peek(direction) else {
             return;
         };
-        let shape = self.sheet.chunk_shape();
-        let mut keys = transaction
-            .changes(direction)
+        let changes = match &transaction.change {
+            Change::Cells { forward, inverse } => match direction {
+                Direction::Undo => inverse,
+                Direction::Redo => forward,
+            },
+            // A map swap needs no cell data, so it never waits for loads.
+            Change::Structure(_) => {
+                self.apply_history(direction);
+                return;
+            }
+        };
+        let mut keys = changes
             .iter()
-            .map(|change| shape.address(change.position).0)
+            .filter_map(|change| self.sheet.chunk_key_of(change.position))
             .collect::<Vec<_>>();
         keys.sort_unstable();
         keys.dedup();
@@ -868,10 +894,30 @@ impl WorkbookSession {
         let Some(transaction) = self.history.peek(direction) else {
             return;
         };
-        let changes = transaction.changes(direction).to_vec();
         let label = transaction.label;
-        match self.sheet.apply_changes(&changes) {
-            Ok(_) => {
+        let applied = match &transaction.change {
+            Change::Cells { forward, inverse } => {
+                let changes = match direction {
+                    Direction::Undo => inverse.clone(),
+                    Direction::Redo => forward.clone(),
+                };
+                self.sheet.apply_changes(&changes).map(|_| ())
+            }
+            Change::Structure(edit) => {
+                let edit = edit.clone();
+                match direction {
+                    Direction::Undo => self.sheet.apply_axis(edit.axis, &edit.before, &[]),
+                    Direction::Redo => {
+                        self.sheet
+                            .apply_axis(edit.axis, &edit.after, &edit.detached);
+                    }
+                }
+                self.geometry_changed = true;
+                Ok(())
+            }
+        };
+        match applied {
+            Ok(()) => {
                 if let Some(transaction) = self.history.complete(direction) {
                     self.selection = transaction.selection;
                     self.sheet.set_restore_point(self.selection.active());
@@ -888,6 +934,28 @@ impl WorkbookSession {
                     Direction::Undo => format!("Could not undo: {error}"),
                     Direction::Redo => format!("Could not redo: {error}"),
                 };
+            }
+        }
+    }
+
+    /// Records a transaction and lets the reclaimer clear deleted rows or
+    /// columns that undo can no longer bring back.
+    fn record(&mut self, transaction: Transaction) {
+        let evicted = self.history.record(transaction);
+        self.release(evicted);
+    }
+
+    fn clear_history(&mut self) {
+        let dropped = self.history.clear();
+        self.release(dropped);
+    }
+
+    fn release(&mut self, transactions: Vec<Transaction>) {
+        for transaction in transactions {
+            if let Change::Structure(edit) = transaction.change
+                && !edit.detached.is_empty()
+            {
+                self.sheet.release_detached(edit.axis, &edit.detached);
             }
         }
     }
@@ -909,17 +977,120 @@ impl WorkbookSession {
             return Ok(());
         }
         if changes.len() > self.config.max_undo_cells {
-            self.history.clear();
+            self.clear_history();
             self.status = format!("This {label} was too large to undo");
             return Ok(());
         }
-        self.history.record(Transaction {
+        self.record(Transaction {
             label,
-            forward: changes,
-            inverse,
+            change: Change::Cells {
+                forward: changes,
+                inverse,
+            },
             selection: self.selection,
         });
         Ok(())
+    }
+
+    // ----- Rows and columns --------------------------------------------
+
+    /// Inserts as many rows as the selection is tall, above it.
+    pub fn insert_rows(&mut self) {
+        self.restructure(DimensionAxis::Row, Restructure::Insert);
+    }
+
+    /// Deletes the rows the selection spans.
+    pub fn delete_rows(&mut self) {
+        self.restructure(DimensionAxis::Row, Restructure::Delete);
+    }
+
+    /// Inserts as many columns as the selection is wide, to its left.
+    pub fn insert_columns(&mut self) {
+        self.restructure(DimensionAxis::Column, Restructure::Insert);
+    }
+
+    /// Deletes the columns the selection spans.
+    pub fn delete_columns(&mut self) {
+        self.restructure(DimensionAxis::Column, Restructure::Delete);
+    }
+
+    fn restructure(&mut self, axis: DimensionAxis, kind: Restructure) {
+        if !self.accepts_edits() || !self.sheet.is_open() {
+            return;
+        }
+        let _ = self.commit_edit(false);
+        self.cancel_pending();
+        let range = self.selection.range();
+        let (at, count) = match axis {
+            DimensionAxis::Row => (range.start_row, range.end_row - range.start_row),
+            DimensionAxis::Column => (range.start_column, range.end_column - range.start_column),
+        };
+        let result = match kind {
+            Restructure::Insert => self.sheet.insert(axis, at, count),
+            Restructure::Delete => self.sheet.delete(axis, at, count),
+        };
+        let noun = match (axis, count) {
+            (DimensionAxis::Row, 1) => "row",
+            (DimensionAxis::Row, _) => "rows",
+            (DimensionAxis::Column, 1) => "column",
+            (DimensionAxis::Column, _) => "columns",
+        };
+        let (verb, label) = match (kind, axis) {
+            (Restructure::Insert, DimensionAxis::Row) => ("Inserted", "insert rows"),
+            (Restructure::Insert, DimensionAxis::Column) => ("Inserted", "insert columns"),
+            (Restructure::Delete, DimensionAxis::Row) => ("Deleted", "delete rows"),
+            (Restructure::Delete, DimensionAxis::Column) => ("Deleted", "delete columns"),
+        };
+        match result {
+            Ok(edit) => {
+                // `None` means nothing at or after the edit had content, so
+                // the sheet looks the same and there is nothing to undo.
+                if let Some(edit) = edit {
+                    self.record_structure(label, edit);
+                }
+                self.status = format!("{verb} {count} {noun}");
+                self.sync_buffer();
+            }
+            Err(SheetError::ContentWouldLeaveSheet { axis }) => {
+                self.status = format!(
+                    "Can't insert here: data would be pushed past the last {axis} of the sheet"
+                );
+            }
+            Err(error) => self.status = format!("Could not {label}: {error}"),
+        }
+    }
+
+    fn record_structure(&mut self, label: &'static str, edit: StructureEdit) {
+        self.geometry_changed = true;
+        self.record(Transaction {
+            label,
+            change: Change::Structure(edit),
+            selection: self.selection,
+        });
+    }
+
+    /// Clears stored cells of deleted rows or columns that undo can no
+    /// longer restore, a few chunks per call.
+    fn reclaim(&mut self) {
+        self.reclaim_busy = false;
+        if self.pending.is_some() || !self.sheet.has_reclaim_work() {
+            return;
+        }
+        for _ in 0..RECLAIM_STEPS_PER_POLL {
+            match self.sheet.reclaim_step() {
+                ReclaimStep::Idle => return,
+                ReclaimStep::Progress => {}
+                ReclaimStep::Waiting(_) => {
+                    // The chunk is pinned; planning again submits its load,
+                    // and the load's completion wakes the next poll.
+                    if let Some(region) = self.planned_region {
+                        self.plan_visible_region(region);
+                    }
+                    return;
+                }
+            }
+        }
+        self.reclaim_busy = self.sheet.has_reclaim_work();
     }
 
     // ----- Dimensions --------------------------------------------------
@@ -1016,7 +1187,7 @@ impl WorkbookSession {
         };
         let keys = match &pending {
             Pending::BeginEdit { position, .. } | Pending::Commit { position, .. } => {
-                vec![self.sheet.chunk_shape().address(*position).0]
+                self.sheet.chunk_key_of(*position).into_iter().collect()
             }
             Pending::ClearRange { keys, .. } | Pending::History { keys, .. } => keys.clone(),
         };

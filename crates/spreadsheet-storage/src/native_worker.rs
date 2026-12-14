@@ -133,7 +133,7 @@ where
                     backend = Some(candidate);
                     Ok(opened)
                 });
-                on_event(StorageEvent::Opened(OpenResult { result }));
+                on_event(StorageEvent::Opened(Box::new(OpenResult { result })));
             }
             StorageCommand::LoadChunks {
                 request_id,
@@ -261,6 +261,11 @@ mod tests {
             default_column_width: 96.0,
             row_height_overrides: vec![(5_000_000, 27.0)],
             column_width_overrides: vec![(12, 150.0)],
+            row_layout: spreadsheet_core::AxisMap::identity(spreadsheet_core::SHEET_ROWS).layout(),
+            column_layout: spreadsheet_core::AxisMap::identity(spreadsheet_core::SHEET_COLUMNS)
+                .layout(),
+            detached_rows: Vec::new(),
+            detached_columns: Vec::new(),
             generation: 9,
         }
     }

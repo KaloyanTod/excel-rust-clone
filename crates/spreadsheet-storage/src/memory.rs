@@ -80,12 +80,18 @@ impl MemoryStorage {
                     }
                     match command {
                         StorageCommand::Open { .. } => {
-                            on_event(StorageEvent::Opened(OpenResult {
+                            on_event(StorageEvent::Opened(Box::new(OpenResult {
                                 result: Ok(OpenedWorkbook {
                                     metadata: metadata.clone(),
                                     allocated_chunks: chunks.keys().copied().collect(),
+                                    chunk_summaries: chunks
+                                        .iter()
+                                        .filter_map(|(key, chunk)| {
+                                            chunk.summary().map(|summary| (*key, summary))
+                                        })
+                                        .collect(),
                                 }),
-                            }));
+                            })));
                         }
                         StorageCommand::LoadChunks {
                             request_id,

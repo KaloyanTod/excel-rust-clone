@@ -22,7 +22,9 @@ pub const OVERSCAN_CELLS: u32 = 1;
 /// Distance on either side of a separator that starts a resize drag.
 pub const RESIZE_HIT_TOLERANCE: f32 = 4.0;
 
-const LAST_CELL_INDEX: u64 = u64::MAX - 1;
+/// Last visible row and column index. Both axes share the same limit.
+const LAST_CELL_INDEX: u64 = spreadsheet_core::SHEET_ROWS - 1;
+const _: () = assert!(spreadsheet_core::SHEET_ROWS == spreadsheet_core::SHEET_COLUMNS);
 const AXIS_WALK_LIMIT: usize = 4_096;
 const LAYOUT_CELL_LIMIT: usize = 65_536;
 const MAX_LEADING_OVERSCAN: u32 = 4_096;
@@ -596,7 +598,7 @@ pub fn ensure_cell_visible_with_grid_layout(
     position: CellPosition,
     grid_layout: GridLayout,
 ) -> bool {
-    if position.row == u64::MAX || position.column == u64::MAX {
+    if !position.is_valid() {
         return false;
     }
     let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
@@ -695,7 +697,7 @@ fn visible_axis_layout(
         });
         screen_start += f64::from(size);
 
-        let Some(next) = index.checked_add(1).filter(|next| *next < u64::MAX) else {
+        let Some(next) = index.checked_add(1).filter(|next| *next <= LAST_CELL_INDEX) else {
             break;
         };
         index = next;
@@ -958,6 +960,9 @@ mod tests {
 
     use super::*;
 
+    /// One past the last row and column of the sheet.
+    const EDGE: u64 = spreadsheet_core::SHEET_ROWS;
+
     struct MockSheet {
         default_row_height: f32,
         default_column_width: f32,
@@ -1050,12 +1055,12 @@ mod tests {
     }
 
     #[test]
-    fn layout_near_u64_boundary_never_wraps() {
+    fn layout_near_the_sheet_edge_never_passes_it() {
         let sheet = MockSheet::uniform();
         let view = viewport(
             ViewportOrigin {
-                row: u64::MAX - 2,
-                column: u64::MAX - 2,
+                row: EDGE - 2,
+                column: EDGE - 2,
                 x_inside_column: 0.0,
                 y_inside_row: 0.0,
             },
@@ -1064,16 +1069,10 @@ mod tests {
         );
         let layout = visible_layout(&sheet, &view);
 
-        assert_eq!(
-            indices(&layout.columns),
-            vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1]
-        );
-        assert_eq!(
-            indices(&layout.rows),
-            vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1]
-        );
-        assert_eq!(layout.region.end_row, u64::MAX);
-        assert_eq!(layout.region.end_column, u64::MAX);
+        assert_eq!(indices(&layout.columns), vec![EDGE - 3, EDGE - 2, EDGE - 1]);
+        assert_eq!(indices(&layout.rows), vec![EDGE - 3, EDGE - 2, EDGE - 1]);
+        assert_eq!(layout.region.end_row, EDGE);
+        assert_eq!(layout.region.end_column, EDGE);
     }
 
     #[test]
@@ -1181,8 +1180,8 @@ mod tests {
         let sheet = MockSheet::uniform();
         let mut view = viewport(
             ViewportOrigin {
-                row: u64::MAX - 1,
-                column: u64::MAX - 1,
+                row: EDGE - 1,
+                column: EDGE - 1,
                 x_inside_column: 90.0,
                 y_inside_row: 10.0,
             },
@@ -1191,8 +1190,8 @@ mod tests {
         );
 
         assert!(pan_viewport(&sheet, &mut view, 10_000.0, 10_000.0));
-        assert_eq!(view.origin.column, u64::MAX - 1);
-        assert_eq!(view.origin.row, u64::MAX - 1);
+        assert_eq!(view.origin.column, EDGE - 1);
+        assert_eq!(view.origin.row, EDGE - 1);
         assert!(view.origin.x_inside_column < 100.0);
         assert!(view.origin.y_inside_row < 20.0);
     }

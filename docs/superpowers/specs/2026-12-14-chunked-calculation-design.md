@@ -1,6 +1,6 @@
 # Chunked calculation design
 
-Status: approved direction (approach A), stage 1 in progress.
+Status: approved direction (approach A). Stage 1 implemented; stage 2 next.
 
 ## Intent
 

@@ -18,8 +18,8 @@ mod native_worker;
 mod redb_backend;
 
 pub use codec::{
-    CodecConfig, DEFAULT_MAX_DECOMPRESSED_CHUNK_BYTES, decode_chunk, decode_chunk_with_config,
-    decode_metadata, encode_chunk, encode_metadata,
+    CodecConfig, DEFAULT_MAX_DECOMPRESSED_CHUNK_BYTES, decode_chunk, decode_chunk_summary,
+    decode_chunk_with_config, decode_metadata, encode_chunk, encode_chunk_summary, encode_metadata,
 };
 pub use command::{
     ChunkWriteAcknowledgement, FlushId, LoadResult, LoadedBatch, LoadedChunk, OpenResult,

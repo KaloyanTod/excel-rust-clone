@@ -1,14 +1,19 @@
 //! Synchronous redb operations used exclusively by the native worker thread.
 
-use std::{collections::HashSet, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use spreadsheet_core::{ChunkKey, ChunkShape, ChunkWriteSnapshot};
 
 use crate::{
     ChunkWriteAcknowledgement, LoadedBatch, LoadedChunk, OpenedWorkbook, StorageError,
-    UnreadableChunk, WorkbookMetadataSnapshot, decode_chunk, decode_metadata, encode_chunk,
-    encode_metadata,
+    UnreadableChunk, WorkbookMetadataSnapshot, decode_chunk, decode_chunk_summary, decode_metadata,
+    encode_chunk, encode_chunk_summary, encode_metadata,
 };
 
 const WORKBOOK_METADATA_KEY: &str = "workbook";
@@ -17,6 +22,8 @@ const WORKBOOK_METADATA_KEY: &str = "workbook";
 const METADATA: TableDefinition<&str, &[u8]> = TableDefinition::new("metadata");
 /// Sparse independently encoded chunk values.
 const CHUNKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chunks");
+/// Bounds of each stored chunk, written in the same transaction as the chunk.
+const CHUNK_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chunk_index");
 
 pub(crate) struct RedbBackend {
     database: Database,
@@ -70,9 +77,34 @@ impl RedbBackend {
             }
             keys
         };
+        let chunk_summaries = {
+            let table = read
+                .open_table(CHUNK_INDEX)
+                .map_err(|error| StorageError::Transaction(error.to_string()))?;
+            let mut summaries = HashMap::new();
+            let entries = table
+                .iter()
+                .map_err(|error| StorageError::Transaction(error.to_string()))?;
+            for entry in entries {
+                let (key, value) =
+                    entry.map_err(|error| StorageError::Transaction(error.to_string()))?;
+                let Ok(key) = decode_chunk_key(key.value()) else {
+                    continue;
+                };
+                // A bad summary only makes that chunk's bounds conservative.
+                match decode_chunk_summary(value.value(), chunk_shape) {
+                    Some(summary) if allocated_chunks.contains(&key) => {
+                        let _ = summaries.insert(key, summary);
+                    }
+                    _ => tracing::warn!(?key, "ignoring unusable chunk summary"),
+                }
+            }
+            summaries
+        };
         Ok(OpenedWorkbook {
             metadata,
             allocated_chunks,
+            chunk_summaries,
         })
     }
 
@@ -168,7 +200,7 @@ impl RedbBackend {
             validate_chunk_key(snapshot.key, shape).map_err(StorageError::Codec)?;
             for (local, _) in snapshot.data.iter() {
                 shape
-                    .global_position(snapshot.key, *local)
+                    .global_id(snapshot.key, *local)
                     .map_err(|error| StorageError::Codec(error.to_string()))?;
             }
             if !seen.insert(snapshot.key) {
@@ -181,7 +213,14 @@ impl RedbBackend {
             let value = if deleted {
                 None
             } else {
-                Some(encode_chunk(shape, &snapshot.data)?)
+                let summary = snapshot
+                    .data
+                    .summary()
+                    .map(encode_chunk_summary)
+                    .ok_or_else(|| {
+                        StorageError::Codec("non-empty chunk has no bounds".to_owned())
+                    })?;
+                Some((encode_chunk(shape, &snapshot.data)?, summary))
             };
             prepared.push((encode_chunk_key(snapshot.key), value));
             acknowledgements.push(ChunkWriteAcknowledgement {
@@ -194,7 +233,7 @@ impl RedbBackend {
         let encoded_bytes = prepared
             .iter()
             .filter_map(|(_, value)| value.as_ref())
-            .map(Vec::len)
+            .map(|(chunk, _)| chunk.len())
             .sum::<usize>()
             .saturating_add(encoded_metadata.as_ref().map_or(0, Vec::len));
         let encode_time_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
@@ -208,13 +247,22 @@ impl RedbBackend {
             let mut chunks = write
                 .open_table(CHUNKS)
                 .map_err(|error| StorageError::Transaction(error.to_string()))?;
+            let mut index = write
+                .open_table(CHUNK_INDEX)
+                .map_err(|error| StorageError::Transaction(error.to_string()))?;
             for (key, value) in &prepared {
-                if let Some(value) = value {
+                if let Some((chunk, summary)) = value {
                     let _ = chunks
-                        .insert(key.as_slice(), value.as_slice())
+                        .insert(key.as_slice(), chunk.as_slice())
+                        .map_err(|error| StorageError::Transaction(error.to_string()))?;
+                    let _ = index
+                        .insert(key.as_slice(), summary.as_slice())
                         .map_err(|error| StorageError::Transaction(error.to_string()))?;
                 } else {
                     let _ = chunks
+                        .remove(key.as_slice())
+                        .map_err(|error| StorageError::Transaction(error.to_string()))?;
+                    let _ = index
                         .remove(key.as_slice())
                         .map_err(|error| StorageError::Transaction(error.to_string()))?;
                 }
@@ -278,6 +326,11 @@ impl RedbBackend {
                 .open_table(CHUNKS)
                 .map_err(|error| StorageError::Transaction(error.to_string()))?;
         }
+        {
+            let _index = write
+                .open_table(CHUNK_INDEX)
+                .map_err(|error| StorageError::Transaction(error.to_string()))?;
+        }
         write
             .commit()
             .map_err(|error| StorageError::Transaction(error.to_string()))
@@ -331,8 +384,8 @@ mod tests {
 
     use redb::{ReadableDatabase, TableHandle};
     use spreadsheet_core::{
-        Cell, CellPosition, CellValue, ChunkKey, ChunkShape, ChunkWriteSnapshot, DecodedChunk,
-        LocalCellPosition,
+        Cell, CellPosition, CellValue, ChunkKey, ChunkShape, ChunkSummary, ChunkWriteSnapshot,
+        DecodedChunk, LocalCellPosition,
     };
     use tempfile::tempdir;
 
@@ -348,6 +401,11 @@ mod tests {
             default_column_width: 96.0,
             row_height_overrides: vec![(5_000_000, 30.0)],
             column_width_overrides: vec![(77, 140.0)],
+            row_layout: spreadsheet_core::AxisMap::identity(spreadsheet_core::SHEET_ROWS).layout(),
+            column_layout: spreadsheet_core::AxisMap::identity(spreadsheet_core::SHEET_COLUMNS)
+                .layout(),
+            detached_rows: Vec::new(),
+            detached_columns: Vec::new(),
             generation: 11,
         }
     }
@@ -399,7 +457,7 @@ mod tests {
             .map(|table| table.name().to_owned())
             .collect::<Vec<_>>();
         names.sort();
-        assert_eq!(names, ["chunks", "metadata"]);
+        assert_eq!(names, ["chunk_index", "chunks", "metadata"]);
     }
 
     #[test]
@@ -483,6 +541,42 @@ mod tests {
             batch.unreadable[0].error,
             StorageError::CorruptChunk { key, .. } if key == corrupt
         ));
+    }
+
+    #[test]
+    fn chunk_summaries_are_stored_with_their_chunks() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("workbook.redb");
+        let key = ChunkKey::new(8, 9);
+        let backend = RedbBackend::open(&path).expect("database opens");
+        let write = |data: DecodedChunk, generation| {
+            backend
+                .write_chunks(
+                    &[ChunkWriteSnapshot {
+                        key,
+                        generation,
+                        data: Arc::new(data),
+                    }],
+                    Some(&metadata()),
+                    ChunkShape::default(),
+                )
+                .expect("write commits")
+        };
+        let _ = write(populated_chunk(), 1);
+        let opened = backend.open_workbook().expect("directory scans");
+        assert_eq!(
+            opened.chunk_summaries.get(&key),
+            Some(&ChunkSummary::single(LocalCellPosition::new(17, 3)))
+        );
+
+        let _ = write(DecodedChunk::default(), 2);
+        assert!(
+            backend
+                .open_workbook()
+                .expect("directory scans")
+                .chunk_summaries
+                .is_empty()
+        );
     }
 
     #[test]
