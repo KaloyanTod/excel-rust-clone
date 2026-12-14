@@ -10,8 +10,6 @@ pub trait SheetView {
     /// Returns a ready populated cell. Missing and loading cells both render
     /// visually empty; editing code must use `VirtualSheet::availability`.
     fn cell(&self, position: CellPosition) -> Option<&Cell>;
-    /// Returns the selected cell.
-    fn active_cell(&self) -> CellPosition;
     /// Returns the effective row height.
     fn row_height(&self, row: u64) -> f32;
     /// Returns the effective column width.
@@ -86,24 +84,6 @@ impl Sheet {
         self.acknowledge_in_memory_changes();
     }
 
-    /// Changes the active cell, saturating invalid exclusive-boundary input.
-    pub fn set_active_cell(&mut self, position: CellPosition) {
-        let valid = CellPosition::new(
-            position.row.min(u64::MAX - 1),
-            position.column.min(u64::MAX - 1),
-        );
-        self.inner
-            .set_active_cell(valid)
-            .expect("the compatibility sheet is open");
-        self.acknowledge_in_memory_changes();
-    }
-
-    /// Moves by signed deltas without wrapping either coordinate.
-    pub fn move_active_cell(&mut self, row_delta: i64, column_delta: i64) {
-        let _ = self.inner.move_active_cell(row_delta, column_delta);
-        self.acknowledge_in_memory_changes();
-    }
-
     /// Stores a sparse row-height override.
     pub fn set_row_height(&mut self, row: u64, size: f32) -> Result<(), SheetError> {
         self.inner.set_row_height(row, size)?;
@@ -128,12 +108,6 @@ impl Sheet {
     #[must_use]
     pub fn cell(&self, position: CellPosition) -> Option<&Cell> {
         SheetView::cell(self, position)
-    }
-
-    /// Convenience inherent active-cell lookup.
-    #[must_use]
-    pub fn active_cell(&self) -> CellPosition {
-        SheetView::active_cell(self)
     }
 
     /// Convenience inherent row-height lookup.
@@ -164,10 +138,6 @@ impl Default for Sheet {
 impl SheetView for Sheet {
     fn cell(&self, position: CellPosition) -> Option<&Cell> {
         self.inner.cell(position)
-    }
-
-    fn active_cell(&self) -> CellPosition {
-        self.inner.active_cell()
     }
 
     fn row_height(&self, row: u64) -> f32 {
@@ -201,25 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn movement_saturates_at_representation_boundaries() {
-        let mut sheet = Sheet::new();
-        sheet.set_active_cell(CellPosition::new(u64::MAX - 1, u64::MAX - 1));
-        sheet.move_active_cell(1, 1);
-        assert_eq!(
-            sheet.active_cell(),
-            CellPosition::new(u64::MAX - 1, u64::MAX - 1)
-        );
-        sheet.move_active_cell(i64::MIN, i64::MIN);
-        assert_eq!(
-            sheet.active_cell(),
-            CellPosition::new(u64::MAX - 1 - (1_u64 << 63), u64::MAX - 1 - (1_u64 << 63))
-        );
-        sheet.set_active_cell(CellPosition::default());
-        sheet.move_active_cell(-1, -1);
-        assert_eq!(sheet.active_cell(), CellPosition::default());
-    }
-
-    #[test]
     fn dimensions_use_u64_sparse_keys_and_validate_sizes() {
         let mut sheet = Sheet::new();
         sheet.set_row_height(5_000_000, 33.0).expect("valid height");
@@ -235,6 +186,6 @@ mod tests {
     fn sheet_view_is_object_safe() {
         let sheet = Sheet::new();
         let view: &dyn SheetView = &sheet;
-        assert_eq!(view.active_cell(), CellPosition::default());
+        assert_eq!(view.cell(CellPosition::default()), None);
     }
 }

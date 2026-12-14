@@ -1,0 +1,519 @@
+//! Paints the visible grid with egui shapes.
+//!
+//! Backgrounds, grid lines and header borders go into one pixel-snapped
+//! [`Mesh`]; the selection border into a second one. Text is laid out with
+//! egui's own fonts, so the grid and the in-cell editor use the same typeface
+//! and metrics, and egui's galley cache avoids reshaping unchanged text.
+
+use egui::{Color32, FontId, Mesh, Painter, Pos2, Shape, Vec2, emath::GuiRounding, pos2};
+use spreadsheet_core::{
+    CellPosition, CellRegion, CellValue, Selection, SheetView, format_general_number,
+};
+
+use crate::geometry::{
+    AxisCellLayout, Rect, Viewport, VisibleLayout, column_label, corner_header_rect, grid_body_rect,
+};
+
+/// Unzoomed cell font size in points.
+pub const CELL_FONT_SIZE: f32 = 14.0;
+
+/// Header label font size in points (headers do not zoom).
+pub const HEADER_FONT_SIZE: f32 = 13.0;
+
+/// Unzoomed horizontal gap between a cell edge and its text.
+pub const CELL_TEXT_PADDING: f32 = 5.0;
+
+const SELECTION_BORDER_WIDTH: f32 = 2.0;
+const OFFSCREEN_MARGIN: f32 = 8.0;
+
+const BODY_COLOR: Color32 = Color32::WHITE;
+const HEADER_COLOR: Color32 = Color32::from_rgb(241, 243, 246);
+const SELECTED_HEADER_COLOR: Color32 = Color32::from_rgb(214, 232, 255);
+const CORNER_COLOR: Color32 = Color32::from_rgb(227, 230, 235);
+const GRID_COLOR: Color32 = Color32::from_rgb(201, 207, 214);
+const HEADER_BORDER_COLOR: Color32 = Color32::from_rgb(158, 166, 176);
+const SELECTION_FILL_COLOR: Color32 = Color32::from_rgb(230, 242, 255);
+const SELECTION_BORDER_COLOR: Color32 = Color32::from_rgb(31, 107, 209);
+const HEADER_TEXT_COLOR: Color32 = Color32::from_rgb(54, 60, 70);
+const CELL_TEXT_COLOR: Color32 = Color32::from_rgb(28, 32, 38);
+
+/// View state drawn over the cells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GridOverlay {
+    /// Highlighted range and active cell.
+    pub selection: Selection,
+    /// Cell whose text is hidden because an editor is drawn over it.
+    pub editing_cell: Option<CellPosition>,
+}
+
+/// The font used for cell text at a spreadsheet zoom level. In-cell editors
+/// should use it so editing does not change the text's appearance.
+#[must_use]
+pub fn cell_font(zoom: f32) -> FontId {
+    FontId::proportional(CELL_FONT_SIZE * usable_zoom(zoom))
+}
+
+pub(crate) fn paint_grid(
+    painter: &Painter,
+    rect: egui::Rect,
+    sheet: &dyn SheetView,
+    viewport: &Viewport,
+    layout: &VisibleLayout,
+    zoom: f32,
+    overlay: &GridOverlay,
+) {
+    if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(rect);
+    let frame = Frame {
+        origin: rect.min.to_vec2(),
+        pixels_per_point: (viewport.scale_factor as f32).max(0.25),
+        body: grid_body_rect(viewport),
+        viewport,
+        layout,
+        zoom: usable_zoom(zoom),
+    };
+    let range = range_screen_rect(layout, overlay.selection.range());
+
+    let mut background = frame.mesh();
+    paint_backgrounds(&mut background, &frame, overlay, range);
+    paint_grid_lines(&mut background, &frame);
+    painter.add(Shape::mesh(background.mesh));
+
+    paint_headers(&painter, &frame);
+    paint_cell_text(&painter, &frame, sheet, overlay.editing_cell);
+
+    if let Some(range) = range {
+        let mut border = frame.mesh();
+        border.border(
+            range,
+            SELECTION_BORDER_WIDTH,
+            SELECTION_BORDER_COLOR,
+            frame.body,
+        );
+        if !border.mesh.is_empty() {
+            painter.add(Shape::mesh(border.mesh));
+        }
+    }
+}
+
+struct Frame<'a> {
+    origin: Vec2,
+    pixels_per_point: f32,
+    body: Rect,
+    viewport: &'a Viewport,
+    layout: &'a VisibleLayout,
+    zoom: f32,
+}
+
+impl Frame<'_> {
+    fn mesh(&self) -> MeshBuilder {
+        MeshBuilder {
+            mesh: Mesh::default(),
+            origin: self.origin,
+            pixels_per_point: self.pixels_per_point,
+        }
+    }
+
+    fn column_headers(&self) -> Rect {
+        Rect {
+            x: self.body.x,
+            y: 0.0,
+            width: self.body.width,
+            height: self.body.y,
+        }
+    }
+
+    fn row_headers(&self) -> Rect {
+        Rect {
+            x: 0.0,
+            y: self.body.y,
+            width: self.body.x,
+            height: self.body.height,
+        }
+    }
+
+    fn absolute(&self, rect: Rect) -> egui::Rect {
+        egui::Rect::from_min_size(
+            pos2(rect.x, rect.y) + self.origin,
+            egui::vec2(rect.width, rect.height),
+        )
+    }
+
+    fn line_width(&self) -> f32 {
+        1.0 / self.pixels_per_point
+    }
+}
+
+fn paint_backgrounds(
+    background: &mut MeshBuilder,
+    frame: &Frame<'_>,
+    overlay: &GridOverlay,
+    range: Option<Rect>,
+) {
+    let body = frame.body;
+    let column_headers = frame.column_headers();
+    let row_headers = frame.row_headers();
+    background.rect(body, BODY_COLOR);
+    background.rect(column_headers, HEADER_COLOR);
+    background.rect(row_headers, HEADER_COLOR);
+    background.rect(corner_header_rect(), CORNER_COLOR);
+    let Some(range) = range else {
+        return;
+    };
+    background.clipped(
+        Rect {
+            x: range.x,
+            y: 0.0,
+            width: range.width,
+            height: body.y,
+        },
+        column_headers,
+        SELECTED_HEADER_COLOR,
+    );
+    background.clipped(
+        Rect {
+            x: 0.0,
+            y: range.y,
+            width: body.x,
+            height: range.height,
+        },
+        row_headers,
+        SELECTED_HEADER_COLOR,
+    );
+    if !overlay.selection.is_single() {
+        background.clipped(range, body, SELECTION_FILL_COLOR);
+        if let Some(active) = frame.layout.cell_rect(overlay.selection.active()) {
+            background.clipped(active, body, BODY_COLOR);
+        }
+    }
+}
+
+fn paint_grid_lines(background: &mut MeshBuilder, frame: &Frame<'_>) {
+    let body = frame.body;
+    let viewport = frame.viewport;
+    let line = frame.line_width();
+    let column_area = Rect {
+        x: body.x,
+        y: 0.0,
+        width: body.width,
+        height: viewport.height,
+    };
+    for column in &frame.layout.columns {
+        background.clipped(
+            Rect {
+                x: column.screen_end() - line,
+                y: 0.0,
+                width: line,
+                height: viewport.height,
+            },
+            column_area,
+            GRID_COLOR,
+        );
+    }
+    let row_area = Rect {
+        x: 0.0,
+        y: body.y,
+        width: viewport.width,
+        height: body.height,
+    };
+    for row in &frame.layout.rows {
+        background.clipped(
+            Rect {
+                x: 0.0,
+                y: row.screen_end() - line,
+                width: viewport.width,
+                height: line,
+            },
+            row_area,
+            GRID_COLOR,
+        );
+    }
+    background.rect(
+        Rect {
+            x: body.x - line,
+            y: 0.0,
+            width: line,
+            height: viewport.height,
+        },
+        HEADER_BORDER_COLOR,
+    );
+    background.rect(
+        Rect {
+            x: 0.0,
+            y: body.y - line,
+            width: viewport.width,
+            height: line,
+        },
+        HEADER_BORDER_COLOR,
+    );
+}
+
+fn paint_headers(painter: &Painter, frame: &Frame<'_>) {
+    let font = FontId::proportional(HEADER_FONT_SIZE);
+    let column_painter = painter.with_clip_rect(frame.absolute(frame.column_headers()));
+    for column in &frame.layout.columns {
+        if let Ok(label) = column_label(column.index) {
+            let cell = Rect {
+                x: column.screen_start,
+                y: 0.0,
+                width: column.size,
+                height: frame.body.y,
+            };
+            paint_centered(&column_painter, frame, cell, label, &font);
+        }
+    }
+    let row_painter = painter.with_clip_rect(frame.absolute(frame.row_headers()));
+    for row in &frame.layout.rows {
+        if let Some(label) = row.index.checked_add(1) {
+            let cell = Rect {
+                x: 0.0,
+                y: row.screen_start,
+                width: frame.body.x,
+                height: row.size,
+            };
+            paint_centered(&row_painter, frame, cell, label.to_string(), &font);
+        }
+    }
+}
+
+fn paint_centered(painter: &Painter, frame: &Frame<'_>, cell: Rect, label: String, font: &FontId) {
+    let galley = painter.layout_no_wrap(label, font.clone(), HEADER_TEXT_COLOR);
+    let position = pos2(
+        cell.x + (cell.width - galley.size().x) * 0.5,
+        cell.y + (cell.height - galley.size().y) * 0.5,
+    ) + frame.origin;
+    painter.galley(
+        position.round_to_pixels(frame.pixels_per_point),
+        galley,
+        HEADER_TEXT_COLOR,
+    );
+}
+
+fn paint_cell_text(
+    painter: &Painter,
+    frame: &Frame<'_>,
+    sheet: &dyn SheetView,
+    editing_cell: Option<CellPosition>,
+) {
+    let body = frame.body;
+    let body_painter = painter.with_clip_rect(frame.absolute(body));
+    let font = cell_font(frame.zoom);
+    let padding = CELL_TEXT_PADDING * frame.zoom;
+    let columns = &frame.layout.columns;
+    for row in &frame.layout.rows {
+        if row.screen_end() <= body.y || row.screen_start >= body.bottom() {
+            continue;
+        }
+        for (column_slot, column) in columns.iter().enumerate() {
+            if column.screen_end() <= body.x || column.screen_start >= body.right() {
+                continue;
+            }
+            let position = CellPosition::new(row.index, column.index);
+            if Some(position) == editing_cell {
+                continue;
+            }
+            let Some(cell) = sheet.cell(position) else {
+                continue;
+            };
+            let bounds = Rect {
+                x: column.screen_start,
+                y: row.screen_start,
+                width: column.size,
+                height: row.size,
+            };
+            let available = (column.size - padding * 2.0).max(0.0);
+            match &cell.value {
+                CellValue::Number(number) => {
+                    let mut galley = painter.layout_no_wrap(
+                        format_general_number(*number),
+                        font.clone(),
+                        CELL_TEXT_COLOR,
+                    );
+                    if galley.size().x > available {
+                        galley = hash_fill(painter, &font, available);
+                    }
+                    let x = bounds.right() - padding - galley.size().x;
+                    paint_cell_galley(&body_painter, frame, bounds, x, galley);
+                }
+                CellValue::Text(text) if !text.is_empty() => {
+                    let galley =
+                        painter.layout_no_wrap(text.clone(), font.clone(), CELL_TEXT_COLOR);
+                    let x = bounds.x + padding;
+                    if galley.size().x <= available {
+                        paint_cell_galley(&body_painter, frame, bounds, x, galley);
+                    } else {
+                        let needed_right = x + galley.size().x + padding;
+                        let clip_right = spill_extent(
+                            sheet,
+                            row.index,
+                            &columns[column_slot + 1..],
+                            bounds.right(),
+                            needed_right,
+                            editing_cell,
+                        );
+                        let clip = Rect {
+                            width: clip_right - bounds.x,
+                            ..bounds
+                        };
+                        if let Some(clip) = clip.intersection(body) {
+                            let spill_painter = painter.with_clip_rect(frame.absolute(clip));
+                            paint_cell_galley(&spill_painter, frame, bounds, x, galley);
+                        }
+                    }
+                }
+                CellValue::Text(_) => {}
+            }
+        }
+    }
+}
+
+/// Extends overflowing text across empty neighbors, as spreadsheets do.
+fn spill_extent(
+    sheet: &dyn SheetView,
+    row: u64,
+    following: &[AxisCellLayout],
+    cell_right: f32,
+    needed_right: f32,
+    editing_cell: Option<CellPosition>,
+) -> f32 {
+    let mut right = cell_right;
+    for next in following {
+        if right >= needed_right {
+            break;
+        }
+        let position = CellPosition::new(row, next.index);
+        if sheet.cell(position).is_some() || Some(position) == editing_cell {
+            break;
+        }
+        right = next.screen_end();
+    }
+    right
+}
+
+fn hash_fill(painter: &Painter, font: &FontId, available: f32) -> std::sync::Arc<egui::Galley> {
+    let hash_width = painter
+        .layout_no_wrap("#".to_owned(), font.clone(), CELL_TEXT_COLOR)
+        .size()
+        .x
+        .max(1.0);
+    let count = ((available / hash_width).floor() as usize).max(1);
+    painter.layout_no_wrap("#".repeat(count), font.clone(), CELL_TEXT_COLOR)
+}
+
+fn paint_cell_galley(
+    painter: &Painter,
+    frame: &Frame<'_>,
+    bounds: Rect,
+    x: f32,
+    galley: std::sync::Arc<egui::Galley>,
+) {
+    let y = bounds.y + (bounds.height - galley.size().y) * 0.5;
+    let position: Pos2 = pos2(x, y) + frame.origin;
+    painter.galley(
+        position.round_to_pixels(frame.pixels_per_point),
+        galley,
+        CELL_TEXT_COLOR,
+    );
+}
+
+/// Screen rectangle of a cell region, extended past the layout edges where
+/// the region continues offscreen so clipped borders stay open.
+fn range_screen_rect(layout: &VisibleLayout, region: CellRegion) -> Option<Rect> {
+    let (x0, x1) = axis_extent(&layout.columns, region.start_column, region.end_column)?;
+    let (y0, y1) = axis_extent(&layout.rows, region.start_row, region.end_row)?;
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+fn axis_extent(cells: &[AxisCellLayout], start: u64, end: u64) -> Option<(f32, f32)> {
+    let first = cells.first()?;
+    let last = cells.last()?;
+    if end <= first.index || start > last.index {
+        return None;
+    }
+    let leading = if start < first.index {
+        first.screen_start - OFFSCREEN_MARGIN
+    } else {
+        cells.iter().find(|cell| cell.index >= start)?.screen_start
+    };
+    let trailing = if end > last.index.saturating_add(1) {
+        last.screen_end() + OFFSCREEN_MARGIN
+    } else {
+        cells
+            .iter()
+            .rev()
+            .find(|cell| cell.index < end)?
+            .screen_end()
+    };
+    Some((leading, trailing))
+}
+
+struct MeshBuilder {
+    mesh: Mesh,
+    origin: Vec2,
+    pixels_per_point: f32,
+}
+
+impl MeshBuilder {
+    fn rect(&mut self, rect: Rect, color: Color32) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let min = self.snap(pos2(rect.x, rect.y) + self.origin);
+        let max = self.snap(pos2(rect.right(), rect.bottom()) + self.origin);
+        if max.x > min.x && max.y > min.y {
+            self.mesh
+                .add_colored_rect(egui::Rect::from_min_max(min, max), color);
+        }
+    }
+
+    fn clipped(&mut self, rect: Rect, clip: Rect, color: Color32) {
+        if let Some(rect) = rect.intersection(clip) {
+            self.rect(rect, color);
+        }
+    }
+
+    fn border(&mut self, rect: Rect, width: f32, color: Color32, clip: Rect) {
+        for edge in [
+            Rect {
+                height: width,
+                ..rect
+            },
+            Rect {
+                y: rect.bottom() - width,
+                height: width,
+                ..rect
+            },
+            Rect { width, ..rect },
+            Rect {
+                x: rect.right() - width,
+                width,
+                ..rect
+            },
+        ] {
+            self.clipped(edge, clip, color);
+        }
+    }
+
+    fn snap(&self, point: Pos2) -> Pos2 {
+        let scale = self.pixels_per_point;
+        pos2(
+            (point.x * scale).round() / scale,
+            (point.y * scale).round() / scale,
+        )
+    }
+}
+
+fn usable_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    }
+}

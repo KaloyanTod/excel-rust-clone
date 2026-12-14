@@ -31,9 +31,7 @@ fn virtual_sheet_flushes_and_reopens_without_overwriting_unloaded_data() {
     sheet
         .install_opened(opened.metadata, opened.allocated_chunks)
         .expect("new metadata installs");
-    sheet
-        .set_active_cell(position)
-        .expect("active cell changes");
+    sheet.set_restore_point(position);
     sheet.set_row_height(position.row, 31.0).expect("row size");
     sheet
         .set_column_width(position.column, 155.0)
@@ -76,7 +74,7 @@ fn virtual_sheet_flushes_and_reopens_without_overwriting_unloaded_data() {
     reopened
         .install_opened(opened.metadata, opened.allocated_chunks)
         .expect("persisted metadata validates");
-    assert_eq!(reopened.active_cell(), position);
+    assert_eq!(reopened.restore_point(), position);
     assert_eq!(reopened.row_height(position.row), 31.0);
     assert_eq!(reopened.column_width(position.column), 155.0);
     assert!(matches!(
@@ -102,7 +100,7 @@ fn virtual_sheet_flushes_and_reopens_without_overwriting_unloaded_data() {
         Ok(StorageEvent::ChunksLoaded(result)) => reopened.complete_load(
             result.request_id,
             result.view_epoch,
-            result.result.expect("chunk loads"),
+            result.result.expect("chunk loads").chunks,
         ),
         other => panic!("unexpected load event: {other:?}"),
     }

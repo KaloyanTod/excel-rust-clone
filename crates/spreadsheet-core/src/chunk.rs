@@ -220,9 +220,18 @@ impl LocalCellPosition {
 }
 
 /// A decoded sparse chunk containing populated cells only.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct DecodedChunk {
     cells: HashMap<LocalCellPosition, Cell>,
+    /// Sum of text capacities, maintained on every mutation so memory
+    /// estimates never rescan the chunk.
+    text_bytes: usize,
+}
+
+impl PartialEq for DecodedChunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.cells == other.cells
+    }
 }
 
 impl DecodedChunk {
@@ -234,12 +243,21 @@ impl DecodedChunk {
 
     /// Inserts or replaces one populated cell.
     pub fn set_cell(&mut self, local: LocalCellPosition, cell: Cell) -> Option<Cell> {
-        self.cells.insert(local, cell)
+        self.text_bytes = self.text_bytes.saturating_add(text_capacity(&cell));
+        let previous = self.cells.insert(local, cell);
+        if let Some(previous) = &previous {
+            self.text_bytes = self.text_bytes.saturating_sub(text_capacity(previous));
+        }
+        previous
     }
 
     /// Removes one populated cell.
     pub fn clear_cell(&mut self, local: LocalCellPosition) -> Option<Cell> {
-        self.cells.remove(&local)
+        let previous = self.cells.remove(&local);
+        if let Some(previous) = &previous {
+            self.text_bytes = self.text_bytes.saturating_sub(text_capacity(previous));
+        }
+        previous
     }
 
     /// Returns whether the chunk has no populated records.
@@ -277,19 +295,24 @@ impl DecodedChunk {
     /// This is deliberately an estimate rather than process RSS. It includes
     /// the chunk value, hash-table capacity, keys, cell enums, and text string
     /// capacities.
+    ///
+    /// The estimate is maintained incrementally and costs O(1).
     #[must_use]
     pub fn estimated_decoded_bytes(&self) -> usize {
         let bucket_bytes = size_of::<LocalCellPosition>()
             .saturating_add(size_of::<Cell>())
             .saturating_add(1)
             .saturating_mul(self.cells.capacity());
-        self.cells.values().fold(
-            size_of::<Self>().saturating_add(bucket_bytes),
-            |total, cell| match &cell.value {
-                CellValue::Text(text) => total.saturating_add(text.capacity()),
-                CellValue::Number(_) => total,
-            },
-        )
+        size_of::<Self>()
+            .saturating_add(bucket_bytes)
+            .saturating_add(self.text_bytes)
+    }
+}
+
+fn text_capacity(cell: &Cell) -> usize {
+    match &cell.value {
+        CellValue::Text(text) => text.capacity(),
+        CellValue::Number(_) => 0,
     }
 }
 
@@ -428,6 +451,64 @@ mod tests {
         assert!(chunk.clear_cell(first).is_some());
         assert!(chunk.clear_cell(second).is_some());
         assert!(chunk.is_empty());
+    }
+
+    fn full_scan_estimate(chunk: &DecodedChunk) -> usize {
+        let bucket_bytes =
+            (std::mem::size_of::<LocalCellPosition>() + std::mem::size_of::<Cell>() + 1)
+                * chunk.cells.capacity();
+        chunk.cells.values().fold(
+            std::mem::size_of::<DecodedChunk>() + bucket_bytes,
+            |total, cell| match &cell.value {
+                CellValue::Text(text) => total + text.capacity(),
+                CellValue::Number(_) => total,
+            },
+        )
+    }
+
+    #[test]
+    fn estimated_bytes_track_every_mutation_without_rescanning() {
+        let mut chunk = DecodedChunk::default();
+        let mut long = String::with_capacity(512);
+        long.push_str("long text");
+        let steps: Vec<(LocalCellPosition, Option<CellValue>)> = vec![
+            (
+                LocalCellPosition::new(0, 0),
+                Some(CellValue::Text("a".to_owned())),
+            ),
+            (LocalCellPosition::new(0, 1), Some(CellValue::Number(1.0))),
+            (LocalCellPosition::new(0, 0), Some(CellValue::Text(long))),
+            (LocalCellPosition::new(0, 0), Some(CellValue::Number(2.0))),
+            (
+                LocalCellPosition::new(3, 3),
+                Some(CellValue::Text("x".repeat(40))),
+            ),
+            (LocalCellPosition::new(3, 3), None),
+            (LocalCellPosition::new(9, 9), None),
+        ];
+        for (local, value) in steps {
+            match value {
+                Some(value) => {
+                    let _ = chunk.set_cell(local, Cell::new(value));
+                }
+                None => {
+                    let _ = chunk.clear_cell(local);
+                }
+            }
+            assert_eq!(chunk.estimated_decoded_bytes(), full_scan_estimate(&chunk));
+        }
+    }
+
+    #[test]
+    fn equality_ignores_string_capacity() {
+        let mut roomy = String::with_capacity(256);
+        roomy.push_str("same");
+        let mut left = DecodedChunk::default();
+        let mut right = DecodedChunk::default();
+        let local = LocalCellPosition::new(1, 1);
+        let _ = left.set_cell(local, Cell::new(CellValue::Text(roomy)));
+        let _ = right.set_cell(local, Cell::new(CellValue::Text("same".to_owned())));
+        assert_eq!(left, right);
     }
 
     #[test]

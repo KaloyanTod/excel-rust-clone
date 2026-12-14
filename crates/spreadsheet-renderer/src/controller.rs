@@ -1,16 +1,14 @@
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 
 use spreadsheet_core::{Cell, CellPosition, CellRegion, SheetView};
 
 use crate::{
-    PreparedRenderFrame,
     geometry::{
         Rect, ResizeHandle, Viewport, ViewportOrigin, VisibleLayout, ensure_cell_visible,
         grid_body_rect, hit_test_cell, hit_test_resize_handle, normalize_viewport_origin,
         pan_viewport, visible_cell_rect, visible_layout,
     },
-    grid::prepare_grid_vertices,
-    prepare_text_items,
+    paint::{GridOverlay, paint_grid},
 };
 
 /// Read-only visible geometry needed for streaming and diagnostics.
@@ -21,14 +19,14 @@ pub struct FrameMetrics {
     pub columns: usize,
 }
 
-/// CPU-only viewport, hit-testing, and visible-frame preparation.
+/// Viewport, zoom, hit testing, and grid painting.
 ///
-/// It owns no window, surface, device, queue, or presentation state.
+/// It owns no window, surface, device, or sheet. Every method receives the
+/// cache-only [`SheetView`] it needs.
 pub struct RendererController {
     viewport: Viewport,
     layout: VisibleLayout,
     zoom: f32,
-    generation: u64,
 }
 
 impl RendererController {
@@ -45,11 +43,10 @@ impl RendererController {
             viewport,
             layout,
             zoom: 1.0,
-            generation: 0,
         }
     }
 
-    /// Updates the callback's logical size and display scale.
+    /// Updates the grid's logical size and display scale.
     pub fn resize(
         &mut self,
         sheet: &dyn SheetView,
@@ -95,18 +92,18 @@ impl RendererController {
         self.viewport.origin != previous_origin || self.layout.region != previous_region
     }
 
-    /// Sets zoom in the supported 50%-200% range.
-    pub fn set_zoom(&mut self, sheet: &dyn SheetView, zoom: f32) -> bool {
+    /// Sets zoom in the supported 50%-200% range, keeping `anchor` at the same
+    /// screen position where viewport bounds permit.
+    pub fn set_zoom(&mut self, sheet: &dyn SheetView, zoom: f32, anchor: CellPosition) -> bool {
         let zoom = zoom.clamp(0.5, 2.0);
         if (zoom - self.zoom).abs() <= f32::EPSILON {
             return false;
         }
-        let active = sheet.active_cell();
-        let anchor = self.visible_cell_rect(active).map(|rect| (rect.x, rect.y));
+        let before = self.visible_cell_rect(anchor).map(|rect| (rect.x, rect.y));
         self.zoom = zoom;
         self.refresh_layout(sheet);
         if let (Some((anchor_x, anchor_y)), Some(zoomed_rect)) =
-            (anchor, self.visible_cell_rect(active))
+            (before, self.visible_cell_rect(anchor))
         {
             let zoomed = ZoomedSheet::new(sheet, self.zoom);
             let _ = pan_viewport(
@@ -117,7 +114,7 @@ impl RendererController {
             );
             self.refresh_layout(sheet);
         }
-        let _ = self.ensure_cell_visible(sheet, active);
+        let _ = self.ensure_cell_visible(sheet, anchor);
         true
     }
 
@@ -126,42 +123,41 @@ impl RendererController {
         self.zoom
     }
 
+    /// Refreshes the layout and returns the region to stream.
     pub fn prepare_frame(&mut self, sheet: &dyn SheetView) -> FrameMetrics {
         self.refresh_layout(sheet);
         self.metrics()
     }
 
-    /// Snapshots all visible CPU data into an owned frame for the callback.
-    #[must_use]
-    pub fn build_frame(
+    /// Paints the visible grid into `rect`, in egui's screen coordinates.
+    ///
+    /// Reads only resident cells through `sheet`; it never waits for storage.
+    pub fn paint(
         &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
         sheet: &dyn SheetView,
-        editing_cell: Option<CellPosition>,
-    ) -> Arc<PreparedRenderFrame> {
+        overlay: &GridOverlay,
+    ) -> FrameMetrics {
         let started = Instant::now();
         self.refresh_layout(sheet);
-        self.generation = self.generation.saturating_add(1);
-        let zoomed = ZoomedSheet::new(sheet, self.zoom);
-        let frame = Arc::new(PreparedRenderFrame {
-            generation: self.generation,
-            logical_width: self.viewport.width,
-            logical_height: self.viewport.height,
-            pixels_per_point: self.viewport.scale_factor as f32,
-            spreadsheet_zoom: self.zoom,
-            vertices: prepare_grid_vertices(&zoomed, &self.viewport, &self.layout),
-            text: prepare_text_items(&zoomed, &self.viewport, &self.layout, editing_cell),
-        });
+        paint_grid(
+            painter,
+            rect,
+            sheet,
+            &self.viewport,
+            &self.layout,
+            self.zoom,
+            overlay,
+        );
         tracing::trace!(
-            generation = frame.generation,
             region = ?self.layout.region,
             rows = self.layout.rows.len(),
             columns = self.layout.columns.len(),
-            grid_vertices = frame.vertices.len(),
-            text_items = frame.text.len(),
-            build_time_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "built owned visible render frame"
+            paint_time_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "painted visible grid"
         );
-        frame
+        self.metrics()
     }
 
     #[must_use]
@@ -226,10 +222,6 @@ impl SheetView for ZoomedSheet<'_> {
         self.sheet.cell(position)
     }
 
-    fn active_cell(&self) -> CellPosition {
-        self.sheet.active_cell()
-    }
-
     fn row_height(&self, row: u64) -> f32 {
         self.sheet.row_height(row) * self.zoom
     }
@@ -272,24 +264,23 @@ mod tests {
     }
 
     #[test]
-    fn zoom_is_clamped_and_keeps_active_cell_visible() {
-        let mut sheet = Sheet::new();
-        sheet.set_active_cell(CellPosition::new(100, 100));
+    fn zoom_is_clamped_and_keeps_the_anchor_visible() {
+        let sheet = Sheet::new();
+        let anchor = CellPosition::new(100, 100);
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 640.0, 480.0, 1.0);
-        assert!(controller.set_zoom(&sheet, 9.0));
+        assert!(controller.set_zoom(&sheet, 9.0, anchor));
         assert_eq!(controller.zoom(), 2.0);
-        assert!(controller.visible_cell_rect(sheet.active_cell()).is_some());
+        assert!(controller.visible_cell_rect(anchor).is_some());
     }
 
     #[test]
-    fn zero_sized_viewport_builds_an_empty_safe_frame() {
+    fn zero_sized_viewport_has_an_empty_layout() {
         let sheet = Sheet::new();
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 0.0, 0.0, 2.0);
-        let frame = controller.build_frame(&sheet, None);
-        assert!(frame.vertices.is_empty());
-        assert!(frame.text.is_empty());
+        let metrics = controller.prepare_frame(&sheet);
+        assert_eq!((metrics.rows, metrics.columns), (0, 0));
     }
 
     #[test]
@@ -320,24 +311,14 @@ mod tests {
     }
 
     #[test]
-    fn owned_frame_generations_increase_monotonically() {
+    fn zoom_keeps_the_visible_anchor_in_place() {
         let sheet = Sheet::new();
-        let mut controller = RendererController::new(&sheet);
-        controller.resize(&sheet, 320.0, 200.0, 1.0);
-        let first = controller.build_frame(&sheet, None);
-        let second = controller.build_frame(&sheet, None);
-        assert!(second.generation > first.generation);
-    }
-
-    #[test]
-    fn zoom_keeps_the_visible_active_cell_anchored() {
-        let mut sheet = Sheet::new();
-        sheet.set_active_cell(CellPosition::new(3, 2));
+        let anchor = CellPosition::new(3, 2);
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 800.0, 600.0, 1.0);
-        let before = controller.visible_cell_rect(sheet.active_cell()).unwrap();
-        controller.set_zoom(&sheet, 1.5);
-        let after = controller.visible_cell_rect(sheet.active_cell()).unwrap();
+        let before = controller.visible_cell_rect(anchor).unwrap();
+        controller.set_zoom(&sheet, 1.5, anchor);
+        let after = controller.visible_cell_rect(anchor).unwrap();
         assert!(
             (after.x - before.x).abs() <= 1.0,
             "before={before:?}, after={after:?}"

@@ -1,0 +1,14 @@
+[package]
+name = "spreadsheet-session"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+
+[dependencies]
+spreadsheet-core = { path = "../spreadsheet-core" }
+spreadsheet-storage = { path = "../spreadsheet-storage" }
+tracing = "0.1.44"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -16,10 +16,6 @@ impl SheetView for VariableDimensionSheet {
         None
     }
 
-    fn active_cell(&self) -> CellPosition {
-        CellPosition::new(0, 0)
-    }
-
     fn row_height(&self, row: u64) -> f32 {
         if row.is_multiple_of(17) { 28.0 } else { 20.0 }
     }

@@ -8,9 +8,9 @@ rust-version = "1.97"
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
-egui-wgpu.workspace = true
 spreadsheet-core = { path = "../spreadsheet-core" }
 spreadsheet-renderer = { path = "../spreadsheet-renderer" }
+spreadsheet-session = { path = "../spreadsheet-session" }
 spreadsheet-storage = { path = "../spreadsheet-storage" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

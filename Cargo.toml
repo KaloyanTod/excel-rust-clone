@@ -3,6 +3,7 @@ members = [
     "crates/spreadsheet-core",
     "crates/spreadsheet-renderer",
     "crates/spreadsheet-storage",
+    "crates/spreadsheet-session",
     "crates/desktop-app",
 ]
 resolver = "3"
@@ -10,5 +11,3 @@ resolver = "3"
 [workspace.dependencies]
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 egui = "0.36.1"
-egui-wgpu = "0.36.1"
-wgpu = "30.0.0"

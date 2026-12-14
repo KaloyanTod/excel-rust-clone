@@ -45,12 +45,62 @@ impl CellValue {
     ///
     /// This intentionally does not trim the input. For example, `" 12"` is
     /// retained as text rather than silently changing what the user entered.
+    /// Spellings that Rust parses as non-finite floats (`"nan"`, `"inf"`,
+    /// `"1e400"`) are kept as text so a cell never stores NaN or infinity.
     #[must_use]
     pub fn parse_editor_input(input: &str) -> Self {
         match input.parse::<f64>() {
-            Ok(number) => Self::Number(number),
-            Err(_) => Self::Text(input.to_owned()),
+            Ok(number) if number.is_finite() => Self::Number(number),
+            Ok(_) | Err(_) => Self::Text(input.to_owned()),
         }
+    }
+
+    /// Returns the text shown in the grid and placed in an editor buffer.
+    ///
+    /// Numbers use [`format_general_number`]; text is returned unchanged.
+    #[must_use]
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Number(number) => format_general_number(*number),
+        }
+    }
+
+    /// Returns whether the value is numeric.
+    #[must_use]
+    pub const fn is_number(&self) -> bool {
+        matches!(self, Self::Number(_))
+    }
+}
+
+/// Formats a number like a spreadsheet "General" format.
+///
+/// Values are rounded to 15 significant digits, so binary artifacts such as
+/// `0.1 + 0.2` display as `0.3`. Exponents from -9 to 14 use plain notation;
+/// others use `1.5E+20` notation. Non-finite values display as `#NUM!`.
+#[must_use]
+pub fn format_general_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "#NUM!".to_owned();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let scientific = format!("{value:.14e}");
+    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return scientific;
+    };
+    if (-9..15).contains(&exponent) {
+        scientific
+            .parse::<f64>()
+            .map_or(scientific, |rounded| format!("{rounded}"))
+    } else {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{mantissa}E{sign}{:02}", exponent.unsigned_abs())
     }
 }
 
@@ -58,7 +108,7 @@ impl fmt::Display for CellValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => formatter.write_str(text),
-            Self::Number(number) => write!(formatter, "{number}"),
+            Self::Number(number) => formatter.write_str(&format_general_number(*number)),
         }
     }
 }
@@ -105,6 +155,47 @@ mod tests {
         assert_eq!(
             CellValue::parse_editor_input("123.45"),
             CellValue::Number(123.45)
+        );
+    }
+
+    #[test]
+    fn non_finite_spellings_remain_text() {
+        for input in ["nan", "NaN", "inf", "-inf", "infinity", "1e400"] {
+            assert_eq!(
+                CellValue::parse_editor_input(input),
+                CellValue::Text(input.to_owned()),
+                "{input} must not become a non-finite number"
+            );
+        }
+    }
+
+    #[test]
+    fn numbers_display_with_fifteen_significant_digits() {
+        let cases = [
+            (0.1 + 0.2, "0.3"),
+            (123.45, "123.45"),
+            (-0.0, "0"),
+            (0.0, "0"),
+            (1.0 / 3.0, "0.333333333333333"),
+            (100.0, "100"),
+            (123_456_789_012_345.0, "123456789012345"),
+            (1e15, "1E+15"),
+            (1.5e20, "1.5E+20"),
+            (-2.5e-12, "-2.5E-12"),
+            (0.000_000_001, "0.000000001"),
+            (f64::NAN, "#NUM!"),
+            (f64::INFINITY, "#NUM!"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                CellValue::Number(value).display_text(),
+                expected,
+                "{value:e}"
+            );
+        }
+        assert_eq!(
+            CellValue::Text("as typed".to_owned()).display_text(),
+            "as typed"
         );
     }
 

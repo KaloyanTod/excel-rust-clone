@@ -959,7 +959,6 @@ mod tests {
     use super::*;
 
     struct MockSheet {
-        active: CellPosition,
         default_row_height: f32,
         default_column_width: f32,
         row_heights: BTreeMap<u64, f32>,
@@ -969,7 +968,6 @@ mod tests {
     impl MockSheet {
         fn uniform() -> Self {
             Self {
-                active: CellPosition::new(0, 0),
                 default_row_height: 20.0,
                 default_column_width: 100.0,
                 row_heights: BTreeMap::new(),
@@ -981,10 +979,6 @@ mod tests {
     impl SheetView for MockSheet {
         fn cell(&self, _position: CellPosition) -> Option<&Cell> {
             None
-        }
-
-        fn active_cell(&self) -> CellPosition {
-            self.active
         }
 
         fn row_height(&self, row: u64) -> f32 {

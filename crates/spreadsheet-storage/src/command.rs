@@ -71,12 +71,32 @@ pub struct OpenResult {
     pub result: Result<OpenedWorkbook, StorageError>,
 }
 
+/// One requested chunk whose persisted bytes could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableChunk {
+    pub key: ChunkKey,
+    pub error: StorageError,
+}
+
+/// Per-key outcome of a load batch. A corrupt chunk is reported on its own
+/// and never prevents the rest of the batch from loading.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedBatch {
+    /// Keys that loaded; `data: None` confirms the key is no longer stored.
+    pub chunks: Vec<LoadedChunk>,
+    /// Keys whose stored bytes are invalid.
+    pub unreadable: Vec<UnreadableChunk>,
+}
+
 /// Result of a batched load, retaining view epoch for stale-completion policy.
+///
+/// `Err` means the whole batch failed (for example, the read transaction could
+/// not start) and is worth retrying later.
 #[derive(Debug, Clone)]
 pub struct LoadResult {
     pub request_id: RequestId,
     pub view_epoch: u64,
-    pub result: Result<Vec<LoadedChunk>, StorageError>,
+    pub result: Result<LoadedBatch, StorageError>,
 }
 
 /// Generation attempted by one atomic write command.

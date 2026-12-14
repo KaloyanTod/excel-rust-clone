@@ -6,8 +6,9 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use spreadsheet_core::{ChunkKey, ChunkShape, ChunkWriteSnapshot};
 
 use crate::{
-    ChunkWriteAcknowledgement, LoadedChunk, OpenedWorkbook, StorageError, WorkbookMetadataSnapshot,
-    decode_chunk, decode_metadata, encode_chunk, encode_metadata,
+    ChunkWriteAcknowledgement, LoadedBatch, LoadedChunk, OpenedWorkbook, StorageError,
+    UnreadableChunk, WorkbookMetadataSnapshot, decode_chunk, decode_metadata, encode_chunk,
+    encode_metadata,
 };
 
 const WORKBOOK_METADATA_KEY: &str = "workbook";
@@ -75,11 +76,13 @@ impl RedbBackend {
         })
     }
 
+    /// Loads a batch. Transaction failures fail the whole batch; an invalid
+    /// key or undecodable value is reported per key in `unreadable`.
     pub(crate) fn load_chunks(
         &self,
         keys: &[ChunkKey],
         shape: ChunkShape,
-    ) -> Result<Vec<LoadedChunk>, StorageError> {
+    ) -> Result<LoadedBatch, StorageError> {
         let read = self
             .database
             .begin_read()
@@ -88,14 +91,23 @@ impl RedbBackend {
             .open_table(CHUNKS)
             .map_err(|error| StorageError::Transaction(error.to_string()))?;
         let mut seen = HashSet::with_capacity(keys.len());
-        let mut chunks = Vec::with_capacity(keys.len());
+        let mut batch = LoadedBatch {
+            chunks: Vec::with_capacity(keys.len()),
+            unreadable: Vec::new(),
+        };
         let read_started = Instant::now();
         let mut decode_seconds = 0.0_f64;
         let mut encoded_bytes = 0_usize;
         let mut decoded_bytes = 0_usize;
         for &key in keys {
-            validate_chunk_key(key, shape).map_err(StorageError::Codec)?;
             if !seen.insert(key) {
+                continue;
+            }
+            if let Err(reason) = validate_chunk_key(key, shape) {
+                batch.unreadable.push(UnreadableChunk {
+                    key,
+                    error: StorageError::CorruptChunk { key, reason },
+                });
                 continue;
             }
             let encoded_key = encode_chunk_key(key);
@@ -106,25 +118,40 @@ impl RedbBackend {
                 Some(value) => {
                     encoded_bytes = encoded_bytes.saturating_add(value.value().len());
                     let decode_started = Instant::now();
-                    let decoded = Arc::new(decode_chunk(key, shape, value.value())?);
+                    let decoded = decode_chunk(key, shape, value.value());
                     decode_seconds += decode_started.elapsed().as_secs_f64();
-                    decoded_bytes = decoded_bytes.saturating_add(decoded.estimated_decoded_bytes());
-                    Some(decoded)
+                    match decoded {
+                        Ok(decoded) => {
+                            decoded_bytes =
+                                decoded_bytes.saturating_add(decoded.estimated_decoded_bytes());
+                            Some(Arc::new(decoded))
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, ?key, "quarantining unreadable chunk");
+                            batch.unreadable.push(UnreadableChunk { key, error });
+                            continue;
+                        }
+                    }
                 }
                 None => None,
             };
-            chunks.push(LoadedChunk { key, data });
+            batch.chunks.push(LoadedChunk { key, data });
         }
         tracing::debug!(
             requested_chunks = keys.len(),
-            loaded_chunks = chunks.iter().filter(|chunk| chunk.data.is_some()).count(),
+            loaded_chunks = batch
+                .chunks
+                .iter()
+                .filter(|chunk| chunk.data.is_some())
+                .count(),
+            unreadable_chunks = batch.unreadable.len(),
             encoded_bytes,
             decoded_bytes,
             read_time_ms = read_started.elapsed().as_secs_f64() * 1000.0,
             decode_time_ms = decode_seconds * 1000.0,
             "loaded sparse workbook chunks"
         );
-        Ok(chunks)
+        Ok(batch)
     }
 
     pub(crate) fn write_chunks(
@@ -406,9 +433,56 @@ mod tests {
         assert_eq!(opened.allocated_chunks, [key].into_iter().collect());
         let loaded = reopened
             .load_chunks(&[key], ChunkShape::default())
-            .expect("chunk loads");
+            .expect("chunk loads")
+            .chunks;
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].data.as_deref(), Some(&chunk));
+    }
+
+    #[test]
+    fn one_corrupt_chunk_does_not_poison_its_batch() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("workbook.redb");
+        let good = ChunkKey::new(1, 0);
+        let corrupt = ChunkKey::new(2, 0);
+        let backend = RedbBackend::open(&path).expect("database opens");
+        backend
+            .write_chunks(
+                &[ChunkWriteSnapshot {
+                    key: good,
+                    generation: 1,
+                    data: Arc::new(populated_chunk()),
+                }],
+                Some(&metadata()),
+                ChunkShape::default(),
+            )
+            .expect("good chunk commits");
+        {
+            let write = backend.database.begin_write().expect("write transaction");
+            {
+                let mut chunks = write.open_table(super::CHUNKS).expect("chunks table");
+                let _ = chunks
+                    .insert(
+                        encode_chunk_key(corrupt).as_slice(),
+                        [1_u8, 2, 3].as_slice(),
+                    )
+                    .expect("corrupt bytes insert");
+            }
+            write.commit().expect("corrupt chunk commits");
+        }
+
+        let batch = backend
+            .load_chunks(&[corrupt, good], ChunkShape::default())
+            .expect("the batch itself succeeds");
+        assert_eq!(batch.chunks.len(), 1);
+        assert_eq!(batch.chunks[0].key, good);
+        assert_eq!(batch.chunks[0].data.as_deref(), Some(&populated_chunk()));
+        assert_eq!(batch.unreadable.len(), 1);
+        assert_eq!(batch.unreadable[0].key, corrupt);
+        assert!(matches!(
+            batch.unreadable[0].error,
+            StorageError::CorruptChunk { key, .. } if key == corrupt
+        ));
     }
 
     #[test]
@@ -450,7 +524,8 @@ mod tests {
         assert_eq!(
             backend
                 .load_chunks(&[key], ChunkShape::default())
-                .expect("load succeeds")[0]
+                .expect("load succeeds")
+                .chunks[0]
                 .data,
             None
         );

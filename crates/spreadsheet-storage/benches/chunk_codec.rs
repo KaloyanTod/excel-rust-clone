@@ -125,6 +125,7 @@ fn load_once(
         Ok(StorageEvent::ChunksLoaded(result)) => result
             .result
             .expect("benchmark load succeeds")
+            .chunks
             .into_iter()
             .map(|chunk| chunk.data.map_or(0, |data| data.len()))
             .sum(),

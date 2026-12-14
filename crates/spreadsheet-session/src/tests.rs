@@ -1,0 +1,647 @@
+use std::{
+    cell::{Cell as Flag, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use spreadsheet_core::{
+    CacheConfig, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, LoadedChunk,
+    LocalCellPosition, SheetView,
+};
+use spreadsheet_storage::{
+    LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
+    StorageEvent, StoragePort, StorageSubmitError, UnreadableChunk, WriteResult,
+};
+
+use crate::{CloseState, EditTarget, SessionConfig, WorkbookSession};
+
+#[derive(Clone, Default)]
+struct Recorder {
+    commands: Rc<RefCell<Vec<StorageCommand>>>,
+    disconnected: Rc<Flag<bool>>,
+}
+
+impl StoragePort for Recorder {
+    fn submit(&self, command: StorageCommand) -> Result<(), StorageSubmitError> {
+        if self.disconnected.get() {
+            return Err(StorageSubmitError::WorkerDisconnected);
+        }
+        self.commands.borrow_mut().push(command);
+        Ok(())
+    }
+}
+
+impl Recorder {
+    fn take(&self) -> Vec<StorageCommand> {
+        std::mem::take(&mut *self.commands.borrow_mut())
+    }
+}
+
+const A1: CellPosition = CellPosition::new(0, 0);
+const B2: CellPosition = CellPosition::new(1, 1);
+const C3: CellPosition = CellPosition::new(2, 2);
+
+fn config() -> SessionConfig {
+    SessionConfig {
+        cache: CacheConfig {
+            max_estimated_decoded_bytes: 64 * 1024 * 1024,
+            prefetch_chunk_margin: 0,
+        },
+        ..SessionConfig::default()
+    }
+}
+
+fn open_with(
+    config: SessionConfig,
+    allocated: &[ChunkKey],
+) -> (WorkbookSession, Recorder, Instant) {
+    let recorder = Recorder::default();
+    let mut session = WorkbookSession::new(Box::new(recorder.clone()), config);
+    let now = Instant::now();
+    session.handle_storage_event(
+        StorageEvent::Opened(OpenResult {
+            result: Ok(OpenedWorkbook {
+                metadata: None,
+                allocated_chunks: allocated.iter().copied().collect(),
+            }),
+        }),
+        now,
+    );
+    (session, recorder, now)
+}
+
+fn open(allocated: &[ChunkKey]) -> (WorkbookSession, Recorder, Instant) {
+    open_with(config(), allocated)
+}
+
+fn text(value: &str) -> Cell {
+    Cell::new(CellValue::Text(value.to_owned()))
+}
+
+fn type_into(session: &mut WorkbookSession, position: CellPosition, input: &str) {
+    session.select(position);
+    session.begin_edit(EditTarget::Cell, Some(input.to_owned()));
+    assert!(session.commit_edit(false), "edit at {position:?} commits");
+}
+
+fn write_ids(commands: &[StorageCommand]) -> Vec<u64> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            StorageCommand::WriteChunks { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn load_requests(commands: &[StorageCommand]) -> Vec<(u64, u64, Vec<ChunkKey>)> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            StorageCommand::LoadChunks {
+                request_id,
+                view_epoch,
+                keys,
+            } => Some((*request_id, *view_epoch, keys.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn written(request_id: u64, result: Result<(), StorageError>) -> StorageEvent {
+    StorageEvent::ChunksWritten(WriteResult {
+        request_id,
+        chunks: Vec::new(),
+        metadata_generation: None,
+        result,
+    })
+}
+
+fn loaded(
+    request_id: u64,
+    view_epoch: u64,
+    batch: Result<LoadedBatch, StorageError>,
+) -> StorageEvent {
+    StorageEvent::ChunksLoaded(LoadResult {
+        request_id,
+        view_epoch,
+        result: batch,
+    })
+}
+
+fn chunk_with(cells: &[(LocalCellPosition, &str)]) -> Arc<DecodedChunk> {
+    let mut chunk = DecodedChunk::default();
+    for (local, value) in cells {
+        let _ = chunk.set_cell(*local, text(value));
+    }
+    Arc::new(chunk)
+}
+
+fn visible(position: CellPosition) -> CellRegion {
+    CellRegion::single(position).expect("valid region")
+}
+
+#[test]
+fn navigation_and_selection_never_write() {
+    let (mut session, recorder, now) = open(&[]);
+    for _ in 0..50 {
+        session.move_selection(1, 0, false);
+    }
+    session.move_selection(0, 3, true);
+    session.extend_selection_to(CellPosition::new(90, 90));
+
+    assert_eq!(session.poll(now + Duration::from_secs(10)), None);
+    assert!(recorder.take().is_empty());
+}
+
+#[test]
+fn edits_are_debounced_into_one_write() {
+    let (mut session, recorder, now) = open(&[]);
+    type_into(&mut session, A1, "a");
+    type_into(&mut session, B2, "b");
+    type_into(&mut session, C3, "c");
+
+    let debounce = config().write_debounce;
+    assert_eq!(session.poll(now), Some(debounce));
+    assert!(write_ids(&recorder.take()).is_empty());
+    session.poll(now + debounce);
+    assert_eq!(write_ids(&recorder.take()).len(), 1);
+}
+
+#[test]
+fn continuous_editing_is_written_within_the_maximum_delay() {
+    let (mut session, recorder, start) = open(&[]);
+    let step = Duration::from_millis(300);
+    let mut first_write = None;
+    for index in 0..10_u32 {
+        let now = start + step * index;
+        type_into(&mut session, CellPosition::new(u64::from(index), 0), "x");
+        session.poll(now);
+        if !write_ids(&recorder.take()).is_empty() {
+            first_write = Some(index);
+            break;
+        }
+    }
+    assert_eq!(
+        first_write,
+        Some(7),
+        "2.1s is the first poll past the 2s cap"
+    );
+}
+
+#[test]
+fn write_failures_back_off_instead_of_retrying_immediately() {
+    let (mut session, recorder, now) = open(&[]);
+    let retry = config().retry_initial;
+    type_into(&mut session, A1, "x");
+    session.poll(now);
+    let failed_at = now + config().write_debounce;
+    session.poll(failed_at);
+    let first = write_ids(&recorder.take());
+    assert_eq!(first.len(), 1);
+
+    session.handle_storage_event(
+        written(
+            first[0],
+            Err(StorageError::Transaction("disk full".to_owned())),
+        ),
+        failed_at,
+    );
+    assert_eq!(session.poll(failed_at), Some(retry));
+    assert!(recorder.take().is_empty(), "no hot retry loop");
+    assert!(session.status().contains("disk full"));
+
+    session.poll(failed_at + retry);
+    let second = write_ids(&recorder.take());
+    assert_eq!(second.len(), 1);
+    let failed_again = failed_at + retry;
+    session.handle_storage_event(
+        written(
+            second[0],
+            Err(StorageError::Transaction("disk full".to_owned())),
+        ),
+        failed_again,
+    );
+    session.poll(failed_again + retry);
+    assert!(recorder.take().is_empty(), "the delay doubles");
+    session.poll(failed_again + retry * 2);
+    let third = write_ids(&recorder.take());
+    assert_eq!(third.len(), 1);
+
+    session.handle_storage_event(written(third[0], Ok(())), failed_again + retry * 2);
+    assert!(!session.sheet().has_pending_writeback());
+}
+
+#[test]
+fn failed_loads_retry_after_a_backoff() {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    session.plan_visible_region(visible(A1));
+    let requests = load_requests(&recorder.take());
+    assert_eq!(requests.len(), 1);
+    let (request_id, epoch, _) = requests[0].clone();
+
+    session.handle_storage_event(
+        loaded(
+            request_id,
+            epoch,
+            Err(StorageError::Transaction("busy".to_owned())),
+        ),
+        now,
+    );
+    session.plan_visible_region(visible(A1));
+    assert!(load_requests(&recorder.take()).is_empty());
+
+    let retry = config().retry_initial;
+    assert_eq!(session.poll(now), Some(retry));
+    session.poll(now + retry);
+    session.plan_visible_region(visible(A1));
+    assert_eq!(load_requests(&recorder.take())[0].2, vec![key]);
+}
+
+#[test]
+fn pending_edit_resumes_once_its_chunk_loads() {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    session.select(A1);
+    session.begin_edit(EditTarget::Cell, None);
+    assert!(session.editing().is_none());
+    assert!(session.is_waiting_for_data());
+
+    session.plan_visible_region(visible(A1));
+    let (request_id, epoch, _) = load_requests(&recorder.take())[0].clone();
+    session.handle_storage_event(
+        loaded(
+            request_id,
+            epoch,
+            Ok(LoadedBatch {
+                chunks: vec![LoadedChunk {
+                    key,
+                    data: Some(chunk_with(&[(LocalCellPosition::new(0, 0), "persisted")])),
+                }],
+                unreadable: Vec::new(),
+            }),
+        ),
+        now,
+    );
+    assert!(!session.is_waiting_for_data());
+    assert_eq!(session.editing().map(|edit| edit.position), Some(A1));
+    assert_eq!(session.edit_buffer(), "persisted");
+}
+
+#[test]
+fn unreadable_chunk_cancels_the_waiting_edit_and_close_proceeds() {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    session.select(A1);
+    session.begin_edit(EditTarget::Cell, Some("x".to_owned()));
+    assert!(session.is_waiting_for_data());
+
+    session.plan_visible_region(visible(A1));
+    let (request_id, epoch, _) = load_requests(&recorder.take())[0].clone();
+    session.handle_storage_event(
+        loaded(
+            request_id,
+            epoch,
+            Ok(LoadedBatch {
+                chunks: Vec::new(),
+                unreadable: vec![UnreadableChunk {
+                    key,
+                    error: StorageError::CorruptChunk {
+                        key,
+                        reason: "bad bytes".to_owned(),
+                    },
+                }],
+            }),
+        ),
+        now,
+    );
+    assert!(!session.is_waiting_for_data());
+    assert!(session.editing().is_none());
+    assert!(session.status().contains("could not be read"));
+
+    session.request_close();
+    session.poll(now);
+    assert!(
+        recorder
+            .take()
+            .iter()
+            .any(|command| matches!(command, StorageCommand::Flush { .. }))
+    );
+    assert_eq!(session.close_state(), CloseState::Flushing);
+}
+
+#[test]
+fn undo_and_redo_walk_cell_history() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "a");
+    type_into(&mut session, A1, "b");
+
+    session.undo();
+    assert_eq!(session.sheet().cell(A1), Some(&text("a")));
+    session.undo();
+    assert_eq!(session.sheet().cell(A1), None);
+    assert!(!session.can_undo());
+    session.redo();
+    assert_eq!(session.sheet().cell(A1), Some(&text("a")));
+    session.redo();
+    assert_eq!(session.sheet().cell(A1), Some(&text("b")));
+    assert!(!session.can_redo());
+}
+
+#[test]
+fn a_new_edit_discards_the_redo_branch() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "a");
+    session.undo();
+    type_into(&mut session, B2, "b");
+    assert!(!session.can_redo());
+}
+
+#[test]
+fn clearing_a_range_is_one_undoable_step() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "a");
+    type_into(&mut session, B2, "b");
+    type_into(&mut session, C3, "c");
+    session.select(A1);
+    session.extend_selection_to(B2);
+    session.clear_selection();
+
+    assert_eq!(session.sheet().cell(A1), None);
+    assert_eq!(session.sheet().cell(B2), None);
+    assert_eq!(session.sheet().cell(C3), Some(&text("c")));
+    session.undo();
+    assert_eq!(session.sheet().cell(A1), Some(&text("a")));
+    assert_eq!(session.sheet().cell(B2), Some(&text("b")));
+}
+
+#[test]
+fn clearing_a_range_waits_for_unloaded_chunks() {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    session.select(A1);
+    session.extend_selection_to(B2);
+    session.clear_selection();
+    assert!(session.is_waiting_for_data());
+
+    session.plan_visible_region(visible(CellPosition::new(9_000_000, 0)));
+    let (request_id, epoch, keys) = load_requests(&recorder.take())[0].clone();
+    assert!(
+        keys.contains(&key),
+        "the pending range keeps its chunk requested"
+    );
+    session.handle_storage_event(
+        loaded(
+            request_id,
+            epoch,
+            Ok(LoadedBatch {
+                chunks: vec![LoadedChunk {
+                    key,
+                    data: Some(chunk_with(&[
+                        (LocalCellPosition::new(0, 0), "inside"),
+                        (LocalCellPosition::new(5, 5), "outside"),
+                    ])),
+                }],
+                unreadable: Vec::new(),
+            }),
+        ),
+        now,
+    );
+    assert!(!session.is_waiting_for_data());
+    assert_eq!(session.sheet().cell(A1), None);
+    assert_eq!(
+        session.sheet().cell(CellPosition::new(5, 5)),
+        Some(&text("outside"))
+    );
+}
+
+#[test]
+fn close_writes_flushes_and_stops_the_worker() {
+    let (mut session, recorder, now) = open(&[]);
+    type_into(&mut session, A1, "x");
+    session.request_close();
+    session.poll(now);
+    let writes = write_ids(&recorder.take());
+    assert_eq!(writes.len(), 1, "close skips the debounce");
+    assert_eq!(session.close_state(), CloseState::Saving);
+    session.begin_edit(EditTarget::Cell, Some("late".to_owned()));
+    assert!(session.editing().is_none(), "no edits while closing");
+
+    session.handle_storage_event(written(writes[0], Ok(())), now);
+    session.poll(now);
+    let flush_id = recorder
+        .take()
+        .iter()
+        .find_map(|command| match command {
+            StorageCommand::Flush { flush_id } => Some(*flush_id),
+            _ => None,
+        })
+        .expect("flush follows the acknowledged write");
+    session.handle_storage_event(
+        StorageEvent::Flushed {
+            flush_id,
+            result: Ok(()),
+        },
+        now,
+    );
+    assert!(
+        recorder
+            .take()
+            .iter()
+            .any(|command| matches!(command, StorageCommand::Shutdown))
+    );
+    assert_eq!(session.close_state(), CloseState::Stopping);
+    assert!(!session.ready_to_exit());
+    session.handle_storage_event(StorageEvent::WorkerStopped, now);
+    assert!(session.ready_to_exit());
+}
+
+#[test]
+fn close_persists_the_selection_restore_point() {
+    let (mut session, recorder, now) = open(&[]);
+    session.move_selection(5, 2, false);
+    session.request_close();
+    session.poll(now);
+    let metadata = recorder
+        .take()
+        .into_iter()
+        .find_map(|command| match command {
+            StorageCommand::WriteChunks { metadata, .. } => metadata,
+            _ => None,
+        });
+    assert_eq!(
+        metadata.map(|metadata| metadata.active_cell),
+        Some(CellPosition::new(5, 2))
+    );
+}
+
+#[test]
+fn reopening_restores_the_saved_selection() {
+    let recorder = Recorder::default();
+    let mut session = WorkbookSession::new(Box::new(recorder), config());
+    let mut metadata =
+        spreadsheet_core::VirtualSheet::new(CacheConfig::default()).metadata_snapshot();
+    metadata.active_cell = CellPosition::new(40, 3);
+    session.handle_storage_event(
+        StorageEvent::Opened(OpenResult {
+            result: Ok(OpenedWorkbook {
+                metadata: Some(metadata),
+                allocated_chunks: Default::default(),
+            }),
+        }),
+        Instant::now(),
+    );
+    assert_eq!(session.active_cell(), CellPosition::new(40, 3));
+    assert_eq!(session.take_reveal(), Some(CellPosition::new(40, 3)));
+}
+
+#[test]
+fn a_failed_close_write_cancels_close_and_keeps_data() {
+    let (mut session, recorder, now) = open(&[]);
+    type_into(&mut session, A1, "x");
+    session.request_close();
+    session.poll(now);
+    let writes = write_ids(&recorder.take());
+    session.handle_storage_event(
+        written(
+            writes[0],
+            Err(StorageError::Transaction("disk full".to_owned())),
+        ),
+        now,
+    );
+    assert_eq!(session.close_state(), CloseState::Open);
+    assert!(session.sheet().has_pending_writeback());
+    assert!(session.status().contains("Close canceled"));
+}
+
+#[test]
+fn disconnected_storage_allows_exit() {
+    let (mut session, recorder, now) = open(&[]);
+    recorder.disconnected.set(true);
+    type_into(&mut session, A1, "x");
+    session.poll(now);
+    session.poll(now + config().write_debounce);
+    assert!(session.status().contains("disconnected"));
+    session.request_close();
+    assert!(session.ready_to_exit());
+}
+
+#[test]
+fn a_failed_open_keeps_the_window_until_close_is_requested() {
+    let recorder = Recorder::default();
+    let mut session = WorkbookSession::new(Box::new(recorder.clone()), config());
+    let now = Instant::now();
+    session.handle_storage_event(
+        StorageEvent::Opened(OpenResult {
+            result: Err(StorageError::Open("permission denied".to_owned())),
+        }),
+        now,
+    );
+    assert!(session.status().contains("permission denied"));
+    assert!(
+        recorder
+            .take()
+            .iter()
+            .any(|command| matches!(command, StorageCommand::Shutdown))
+    );
+    session.handle_storage_event(StorageEvent::WorkerStopped, now);
+    assert!(!session.ready_to_exit());
+    session.request_close();
+    assert!(session.ready_to_exit());
+}
+
+#[test]
+fn committing_with_move_down_selects_and_reveals_the_next_row() {
+    let (mut session, _recorder, _) = open(&[]);
+    session.select(CellPosition::new(3, 3));
+    let _ = session.take_reveal();
+    session.begin_edit(EditTarget::Cell, Some("x".to_owned()));
+    assert!(session.commit_edit(true));
+    assert_eq!(
+        session.sheet().cell(CellPosition::new(3, 3)),
+        Some(&text("x"))
+    );
+    assert_eq!(session.active_cell(), CellPosition::new(4, 3));
+    assert_eq!(session.take_reveal(), Some(CellPosition::new(4, 3)));
+}
+
+#[test]
+fn extending_reveals_the_focus_corner() {
+    let (mut session, _recorder, _) = open(&[]);
+    session.move_selection(0, 0, false);
+    let _ = session.take_reveal();
+    session.move_selection(3, 0, true);
+    assert_eq!(session.active_cell(), A1);
+    assert_eq!(session.take_reveal(), Some(CellPosition::new(3, 0)));
+}
+
+#[test]
+fn the_edit_buffer_shows_general_formatted_numbers() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "0.30000000000000004");
+    session.select(A1);
+    assert_eq!(session.edit_buffer(), "0.3");
+}
+
+#[test]
+fn new_workbooks_are_seeded_without_undo_history() {
+    let seeded = SessionConfig {
+        seed_new_workbook: vec![(A1, "hello".to_owned())],
+        ..config()
+    };
+    let (session, _recorder, _) = open_with(seeded, &[]);
+    assert_eq!(session.sheet().cell(A1), Some(&text("hello")));
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn resizing_flags_geometry_and_is_debounced() {
+    let (mut session, recorder, now) = open(&[]);
+    let _ = session.take_geometry_changed();
+    for height in 25..40 {
+        assert!(session.set_row_height(2, height as f32));
+    }
+    assert!(session.take_geometry_changed());
+    session.poll(now);
+    assert!(write_ids(&recorder.take()).is_empty());
+    session.poll(now + config().write_debounce);
+    assert_eq!(write_ids(&recorder.take()).len(), 1);
+}
+
+#[test]
+fn an_edit_during_an_in_flight_write_is_written_after_the_acknowledgement() {
+    let (mut session, recorder, start) = open(&[]);
+    let debounce = config().write_debounce;
+    type_into(&mut session, A1, "one");
+    session.poll(start);
+    let first_write_at = start + debounce;
+    session.poll(first_write_at);
+    let first = write_ids(&recorder.take());
+    assert_eq!(first.len(), 1);
+
+    type_into(&mut session, A1, "two");
+    assert_eq!(
+        session.poll(first_write_at),
+        None,
+        "blocked behind the in-flight write: wait for its event, do not spin"
+    );
+    let acknowledged_at = first_write_at + Duration::from_millis(10);
+    session.handle_storage_event(written(first[0], Ok(())), acknowledged_at);
+    assert!(session.poll(acknowledged_at).is_some());
+    assert!(
+        recorder.take().is_empty(),
+        "the newer edit is still debounced"
+    );
+    session.poll(first_write_at + debounce);
+    let second = recorder.take();
+    assert_eq!(write_ids(&second).len(), 1);
+    let StorageCommand::WriteChunks { chunks, .. } = &second[0] else {
+        panic!("expected a chunk write");
+    };
+    assert_eq!(
+        chunks[0].data.cell(LocalCellPosition::new(0, 0)),
+        Some(&text("two"))
+    );
+}

@@ -318,7 +318,9 @@ mod tests {
                 assert_eq!(result.request_id, 2);
                 assert_eq!(result.view_epoch, 99);
                 assert_eq!(
-                    result.result.expect("load succeeds")[0].data.as_deref(),
+                    result.result.expect("load succeeds").chunks[0]
+                        .data
+                        .as_deref(),
                     Some(&expected_chunk)
                 );
             }

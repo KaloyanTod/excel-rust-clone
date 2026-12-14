@@ -22,8 +22,9 @@ pub use codec::{
     decode_metadata, encode_chunk, encode_metadata,
 };
 pub use command::{
-    ChunkWriteAcknowledgement, FlushId, LoadResult, LoadedChunk, OpenResult, OpenedWorkbook,
-    RequestId, StorageCommand, StorageEvent, WorkbookMetadataSnapshot, WriteResult,
+    ChunkWriteAcknowledgement, FlushId, LoadResult, LoadedBatch, LoadedChunk, OpenResult,
+    OpenedWorkbook, RequestId, StorageCommand, StorageEvent, UnreadableChunk,
+    WorkbookMetadataSnapshot, WriteResult,
 };
 pub use memory::{MemoryStorage, MemoryStorageOptions};
 #[cfg(not(target_arch = "wasm32"))]

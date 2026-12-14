@@ -16,7 +16,12 @@
 //! - Dirty chunks remain resident until their exact generation is acknowledged;
 //!   stale acknowledgements cannot clean newer data.
 //! - Allocated non-resident chunks must load before mutation, so unknown data is
-//!   never interpreted as empty.
+//!   never interpreted as empty. Chunks that fail to decode are quarantined as
+//!   unreadable: they are never re-requested, never edited, and never written.
+//! - A failed read batch is deferred until the owner explicitly retries it, so
+//!   a persistent storage failure cannot become a hot request loop.
+//! - Selection is view state. Only a lazily persisted restore point is kept
+//!   here, and moving it never schedules a write by itself.
 //! - Coordinate math is checked or saturating and never wraps.
 
 use std::{
@@ -41,6 +46,7 @@ const DEFAULT_MAX_ESTIMATED_DECODED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_READ_BATCH_KEYS: usize = 256;
 const MAX_WRITE_BATCH_CHUNKS: usize = 64;
 const MAX_IN_FLIGHT_READ_BATCHES: usize = 4;
+const LAST_CELL_INDEX: u64 = u64::MAX - 1;
 
 /// Byte and prefetch policy for decoded chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +77,7 @@ pub struct ChunkCacheStats {
     pub dirty_chunks: usize,
     pub in_flight_reads: usize,
     pub in_flight_writes: usize,
+    pub unreadable_chunks: usize,
 }
 
 /// Cache-only availability for correctness-sensitive editing code.
@@ -80,6 +87,9 @@ pub enum CellAvailability<'a> {
     Ready(Option<&'a Cell>),
     /// Existing persisted data must be loaded before editing.
     Loading(ChunkKey),
+    /// Persisted data exists but could not be decoded. It stays read-only
+    /// until the workbook is reopened, so it is never overwritten as empty.
+    Unreadable(ChunkKey),
     /// Workbook metadata and the sparse directory have not arrived yet.
     WorkbookOpening,
 }
@@ -93,12 +103,41 @@ pub struct MutationOutcome {
     pub generation: u64,
 }
 
+/// One cell assignment inside an atomic batch. `cell: None` clears the cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellChange {
+    pub position: CellPosition,
+    pub cell: Option<Cell>,
+}
+
+impl CellChange {
+    /// Assigns a populated cell.
+    #[must_use]
+    pub const fn set(position: CellPosition, cell: Cell) -> Self {
+        Self {
+            position,
+            cell: Some(cell),
+        }
+    }
+
+    /// Clears a cell.
+    #[must_use]
+    pub const fn clear(position: CellPosition) -> Self {
+        Self {
+            position,
+            cell: None,
+        }
+    }
+}
+
 /// Immutable metadata handed to persistence rather than serializing live state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkbookMetadataSnapshot {
     /// UI-side dirty generation; codecs intentionally do not serialize it.
     pub generation: u64,
     pub chunk_shape: ChunkShape,
+    /// Selection restore point. It is view state: it rides along with
+    /// document metadata writes and is persisted on close, never on its own.
     pub active_cell: CellPosition,
     pub populated_cell_count: u64,
     pub default_row_height: f32,
@@ -144,6 +183,7 @@ pub struct PrepareRegionStats {
     pub required_chunks: usize,
     pub resident_chunks: usize,
     pub confirmed_empty_chunks: usize,
+    pub unreadable_chunks: usize,
     pub requested_chunks: usize,
     pub ready: bool,
 }
@@ -189,6 +229,7 @@ impl CacheEntry {
 struct PendingWrite {
     chunks: Vec<(ChunkKey, u64)>,
     metadata_generation: Option<u64>,
+    restore_point: Option<CellPosition>,
 }
 
 #[derive(Debug)]
@@ -206,11 +247,15 @@ pub struct VirtualSheet {
     cache_config: CacheConfig,
     resident_bytes: usize,
     pinned_keys: HashSet<ChunkKey>,
-    interaction_pins: HashSet<ChunkKey>,
+    interaction_pins: HashMap<ChunkKey, usize>,
     in_flight_reads: HashMap<ChunkKey, RequestId>,
     in_flight_read_batches: HashSet<RequestId>,
+    deferred_reads: HashSet<ChunkKey>,
+    unreadable: HashSet<ChunkKey>,
+    dirty_keys: HashSet<ChunkKey>,
     pending_writes: HashMap<RequestId, PendingWrite>,
-    active_cell: CellPosition,
+    restore_point: CellPosition,
+    persisted_restore_point: CellPosition,
     dimensions: SheetDimensions,
     populated_cell_count: u64,
     metadata_generation: u64,
@@ -220,6 +265,7 @@ pub struct VirtualSheet {
     open_state: OpenState,
     next_request_id: RequestId,
     next_flush_id: FlushId,
+    revision: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -246,11 +292,15 @@ impl VirtualSheet {
             cache_config,
             resident_bytes: 0,
             pinned_keys: HashSet::new(),
-            interaction_pins: HashSet::new(),
+            interaction_pins: HashMap::new(),
             in_flight_reads: HashMap::new(),
             in_flight_read_batches: HashSet::new(),
+            deferred_reads: HashSet::new(),
+            unreadable: HashSet::new(),
+            dirty_keys: HashSet::new(),
             pending_writes: HashMap::new(),
-            active_cell: CellPosition::default(),
+            restore_point: CellPosition::default(),
+            persisted_restore_point: CellPosition::default(),
             dimensions: SheetDimensions::default(),
             populated_cell_count: 0,
             metadata_generation: 0,
@@ -260,6 +310,7 @@ impl VirtualSheet {
             open_state,
             next_request_id: 1,
             next_flush_id: 1,
+            revision: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -272,7 +323,7 @@ impl VirtualSheet {
         metadata: Option<WorkbookMetadataSnapshot>,
         allocated_chunks: impl IntoIterator<Item = ChunkKey>,
     ) -> Result<(), SheetError> {
-        let (shape, active_cell, populated_cell_count, dimensions) = match metadata {
+        let (shape, restore_point, populated_cell_count, dimensions) = match metadata {
             Some(snapshot) => {
                 let shape =
                     ChunkShape::new(snapshot.chunk_shape.rows, snapshot.chunk_shape.columns)?;
@@ -300,7 +351,8 @@ impl VirtualSheet {
             ),
         };
         self.chunk_shape = shape;
-        self.active_cell = active_cell;
+        self.restore_point = restore_point;
+        self.persisted_restore_point = restore_point;
         self.populated_cell_count = populated_cell_count;
         self.dimensions = dimensions;
         self.directory = ChunkDirectory::from_keys(allocated_chunks);
@@ -310,6 +362,9 @@ impl VirtualSheet {
         self.interaction_pins.clear();
         self.in_flight_reads.clear();
         self.in_flight_read_batches.clear();
+        self.deferred_reads.clear();
+        self.unreadable.clear();
+        self.dirty_keys.clear();
         self.pending_writes.clear();
         self.metadata_generation = 0;
         self.persisted_metadata_generation = 0;
@@ -339,22 +394,71 @@ impl VirtualSheet {
         self.populated_cell_count
     }
 
+    /// Returns whether metadata and the directory have been installed.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open_state == OpenState::Open
+    }
+
+    /// Counts every document mutation (cells and dimensions). View state such
+    /// as the restore point does not change it. Owners compare revisions to
+    /// decide when to debounce writeback.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns the selection restore point loaded from or saved to storage.
+    #[must_use]
+    pub const fn restore_point(&self) -> CellPosition {
+        self.restore_point
+    }
+
+    /// Records where the selection should reopen. This never schedules a write
+    /// by itself; the value rides along with the next metadata write and is
+    /// persisted on close.
+    pub fn set_restore_point(&mut self, position: CellPosition) {
+        self.restore_point = CellPosition::new(
+            position.row.min(LAST_CELL_INDEX),
+            position.column.min(LAST_CELL_INDEX),
+        );
+    }
+
     /// Pins the chunk needed by an in-progress editor or deferred interaction.
+    /// Pins are reference counted; release each with [`Self::unpin_cell`].
     pub fn pin_cell(&mut self, position: CellPosition) -> Result<(), SheetError> {
         if !position.is_valid() {
             return Err(SheetError::CoordinateOverflow);
         }
-        self.interaction_pins
-            .insert(self.chunk_shape.address(position).0);
+        self.pin_chunk(self.chunk_shape.address(position).0);
         Ok(())
     }
 
-    /// Releases a non-frame pin after an interaction commits or is canceled.
+    /// Releases one pin taken by [`Self::pin_cell`].
     pub fn unpin_cell(&mut self, position: CellPosition) {
         if position.is_valid() {
-            self.interaction_pins
-                .remove(&self.chunk_shape.address(position).0);
-            self.maintain_cache();
+            self.unpin_chunk(self.chunk_shape.address(position).0);
+        }
+    }
+
+    /// Pins one chunk for a deferred multi-cell interaction.
+    pub fn pin_chunk(&mut self, key: ChunkKey) {
+        let count = self.interaction_pins.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Releases one pin taken by [`Self::pin_chunk`].
+    pub fn unpin_chunk(&mut self, key: ChunkKey) {
+        self.release_pin(key);
+        self.maintain_cache();
+    }
+
+    fn release_pin(&mut self, key: ChunkKey) {
+        if let Some(count) = self.interaction_pins.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.interaction_pins.remove(&key);
+            }
         }
     }
 
@@ -367,6 +471,8 @@ impl VirtualSheet {
         let (key, local) = self.chunk_shape.address(position);
         if let Some(entry) = self.cache.peek(&key) {
             CellAvailability::Ready(entry.data.cell(local))
+        } else if self.unreadable.contains(&key) {
+            CellAvailability::Unreadable(key)
         } else if self.directory.contains(&key) {
             CellAvailability::Loading(key)
         } else {
@@ -398,6 +504,8 @@ impl VirtualSheet {
                 .ok_or(SheetError::CoordinateOverflow)?;
         }
         self.directory.insert(key);
+        self.dirty_keys.insert(key);
+        self.document_changed();
         self.finish_entry_mutation(key);
         if population_changed {
             self.mark_metadata_dirty()?;
@@ -423,21 +531,23 @@ impl VirtualSheet {
                 generation: 0,
             });
         };
-        let previous = Arc::make_mut(&mut entry.data).clear_cell(local);
-        if previous.is_none() {
+        if entry.data.cell(local).is_none() {
             return Ok(MutationOutcome {
-                previous,
+                previous: None,
                 populated_cell_count: self.populated_cell_count,
                 chunk_key: key,
                 generation: entry.generation,
             });
         }
+        let previous = Arc::make_mut(&mut entry.data).clear_cell(local);
         entry.generation = entry
             .generation
             .checked_add(1)
             .ok_or(SheetError::CoordinateOverflow)?;
         let generation = entry.generation;
         self.populated_cell_count = self.populated_cell_count.saturating_sub(1);
+        self.dirty_keys.insert(key);
+        self.document_changed();
         self.finish_entry_mutation(key);
         self.mark_metadata_dirty()?;
         Ok(MutationOutcome {
@@ -461,28 +571,145 @@ impl VirtualSheet {
         }
     }
 
-    pub fn set_active_cell(&mut self, position: CellPosition) -> Result<bool, SheetError> {
-        self.ensure_open()?;
-        if !position.is_valid() {
-            return Err(SheetError::CoordinateOverflow);
-        }
-        if self.active_cell == position {
-            return Ok(false);
-        }
-        self.active_cell = position;
-        self.mark_metadata_dirty()?;
-        Ok(true)
+    /// Returns the allocated, non-resident, readable chunks that must load
+    /// before the given positions can be mutated. Sorted and deduplicated.
+    #[must_use]
+    pub fn chunks_requiring_load(
+        &self,
+        positions: impl IntoIterator<Item = CellPosition>,
+    ) -> Vec<ChunkKey> {
+        self.keys_requiring_load(
+            positions
+                .into_iter()
+                .filter(|position| position.is_valid())
+                .map(|position| self.chunk_shape.address(position).0),
+        )
     }
 
-    pub fn move_active_cell(&mut self, row_delta: i64, column_delta: i64) -> bool {
-        if self.open_state != OpenState::Open {
-            return false;
+    /// Filters `keys` to the allocated, non-resident, readable chunks.
+    #[must_use]
+    pub fn keys_requiring_load(&self, keys: impl IntoIterator<Item = ChunkKey>) -> Vec<ChunkKey> {
+        let mut keys = keys
+            .into_iter()
+            .filter(|key| {
+                self.directory.contains(key)
+                    && !self.cache.contains(key)
+                    && !self.unreadable.contains(key)
+            })
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Returns the first unreadable chunk among `keys`, if any.
+    #[must_use]
+    pub fn first_unreadable(&self, keys: impl IntoIterator<Item = ChunkKey>) -> Option<ChunkKey> {
+        keys.into_iter().find(|key| self.unreadable.contains(key))
+    }
+
+    /// Applies every change or none of them.
+    ///
+    /// All target chunks are validated before the first mutation and pinned
+    /// while the batch runs, so cache maintenance cannot evict a chunk midway.
+    /// Returns the inverse batch, in application order, that restores the
+    /// previous values (suitable for undo).
+    pub fn apply_changes(&mut self, changes: &[CellChange]) -> Result<Vec<CellChange>, SheetError> {
+        self.ensure_open()?;
+        let mut keys = Vec::with_capacity(changes.len());
+        for change in changes {
+            if !change.position.is_valid() {
+                return Err(SheetError::CoordinateOverflow);
+            }
+            let key = self.chunk_shape.address(change.position).0;
+            self.ensure_resident_for_mutation(key)?;
+            keys.push(key);
         }
-        let next = CellPosition::new(
-            move_axis(self.active_cell.row, row_delta),
-            move_axis(self.active_cell.column, column_delta),
-        );
-        self.set_active_cell(next).unwrap_or(false)
+        keys.sort_unstable();
+        keys.dedup();
+        for key in &keys {
+            self.pin_chunk(*key);
+        }
+        let mut inverse = Vec::with_capacity(changes.len());
+        let mut failure = None;
+        for change in changes {
+            let outcome = match &change.cell {
+                Some(cell) => self.set_cell(change.position, cell.clone()),
+                None => self.clear_cell(change.position),
+            };
+            match outcome {
+                Ok(outcome) => inverse.push(CellChange {
+                    position: change.position,
+                    cell: outcome.previous,
+                }),
+                // Unreachable after validation except for generation overflow.
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        for key in &keys {
+            self.release_pin(*key);
+        }
+        self.maintain_cache();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        inverse.reverse();
+        Ok(inverse)
+    }
+
+    /// Lists allocated chunks intersecting `region`, sorted by key.
+    ///
+    /// Huge regions are answered from the sparse directory instead of walking
+    /// the chunk grid, so the cost is bounded by populated data.
+    #[must_use]
+    pub fn allocated_chunks_in(&self, region: CellRegion) -> Vec<ChunkKey> {
+        if !region.is_valid() || region.is_empty() {
+            return Vec::new();
+        }
+        let bounds = chunk_bounds(self.chunk_shape, region);
+        let grid_size = u128::from(bounds.end_row - bounds.start_row + 1)
+            * u128::from(bounds.end_column - bounds.start_column + 1);
+        let mut keys = if grid_size <= self.directory.len() as u128 {
+            collect_keys(bounds, usize::MAX)
+                .into_iter()
+                .filter(|key| self.directory.contains(key))
+                .collect::<Vec<_>>()
+        } else {
+            self.directory
+                .iter()
+                .copied()
+                .filter(|key| bounds.contains(*key))
+                .collect::<Vec<_>>()
+        };
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Lists populated positions inside `region`, sorted row-major.
+    ///
+    /// Every allocated chunk intersecting the region must be resident.
+    pub fn populated_cells_in(&self, region: CellRegion) -> Result<Vec<CellPosition>, SheetError> {
+        let mut positions = Vec::new();
+        for key in self.allocated_chunks_in(region) {
+            if self.unreadable.contains(&key) {
+                return Err(SheetError::ChunkUnreadable(key));
+            }
+            let Some(entry) = self.cache.peek(&key) else {
+                return Err(SheetError::ChunkNotReady(key));
+            };
+            for (local, _) in entry.data.iter() {
+                if let Ok(position) = self.chunk_shape.global_position(key, *local)
+                    && region.contains(position)
+                {
+                    positions.push(position);
+                }
+            }
+        }
+        positions.sort_unstable_by_key(|position| (position.row, position.column));
+        Ok(positions)
     }
 
     pub fn set_row_height(&mut self, row: u64, size: f32) -> Result<bool, SheetError> {
@@ -494,10 +721,7 @@ impl VirtualSheet {
             .dimensions
             .rows_mut()
             .set(DimensionAxis::Row, row, size)?;
-        if changed {
-            self.mark_metadata_dirty()?;
-        }
-        Ok(changed)
+        self.dimensions_changed(changed)
     }
 
     pub fn set_default_row_height(&mut self, size: f32) -> Result<bool, SheetError> {
@@ -506,10 +730,7 @@ impl VirtualSheet {
             .dimensions
             .rows_mut()
             .set_default(DimensionAxis::Row, size)?;
-        if changed {
-            self.mark_metadata_dirty()?;
-        }
-        Ok(changed)
+        self.dimensions_changed(changed)
     }
 
     pub fn set_column_width(&mut self, column: u64, size: f32) -> Result<bool, SheetError> {
@@ -521,10 +742,7 @@ impl VirtualSheet {
             .dimensions
             .columns_mut()
             .set(DimensionAxis::Column, column, size)?;
-        if changed {
-            self.mark_metadata_dirty()?;
-        }
-        Ok(changed)
+        self.dimensions_changed(changed)
     }
 
     pub fn set_default_column_width(&mut self, size: f32) -> Result<bool, SheetError> {
@@ -533,7 +751,12 @@ impl VirtualSheet {
             .dimensions
             .columns_mut()
             .set_default(DimensionAxis::Column, size)?;
+        self.dimensions_changed(changed)
+    }
+
+    fn dimensions_changed(&mut self, changed: bool) -> Result<bool, SheetError> {
         if changed {
+            self.document_changed();
             self.mark_metadata_dirty()?;
         }
         Ok(changed)
@@ -571,7 +794,7 @@ impl VirtualSheet {
                 .min(maximum.column_block),
         };
 
-        let mut keys = self.interaction_pins.iter().copied().collect::<Vec<_>>();
+        let mut keys = self.interaction_pins.keys().copied().collect::<Vec<_>>();
         keys.sort_unstable();
         let mut seen = keys.iter().copied().collect::<HashSet<_>>();
         for key in visible_keys {
@@ -584,10 +807,19 @@ impl VirtualSheet {
                 keys.push(key);
             }
         }
-        stats.required_chunks = self.pinned_keys.union(&self.interaction_pins).count();
+        stats.required_chunks = self
+            .pinned_keys
+            .iter()
+            .chain(
+                self.interaction_pins
+                    .keys()
+                    .filter(|key| !self.pinned_keys.contains(key)),
+            )
+            .count();
         let mut requested = Vec::new();
         for key in keys {
-            let required = self.pinned_keys.contains(&key) || self.interaction_pins.contains(&key);
+            let required =
+                self.pinned_keys.contains(&key) || self.interaction_pins.contains_key(&key);
             if self.cache.get(&key).is_some() {
                 self.hits = self.hits.saturating_add(1);
                 if required {
@@ -597,12 +829,18 @@ impl VirtualSheet {
                 if required {
                     stats.confirmed_empty_chunks += 1;
                 }
+            } else if self.unreadable.contains(&key) {
+                if required {
+                    stats.unreadable_chunks += 1;
+                    stats.ready = false;
+                }
             } else {
                 self.misses = self.misses.saturating_add(1);
                 if required {
                     stats.ready = false;
                 }
                 if !self.in_flight_reads.contains_key(&key)
+                    && !self.deferred_reads.contains(&key)
                     && requested.len() < MAX_READ_BATCH_KEYS
                     && self.in_flight_read_batches.len() < MAX_IN_FLIGHT_READ_BATCHES
                 {
@@ -631,6 +869,9 @@ impl VirtualSheet {
     }
 
     /// Merges a read completion. Stale view epochs are still valid data.
+    ///
+    /// Every in-flight marker of `request_id` is released, including keys the
+    /// completion did not mention, so no key can stay "in flight" forever.
     pub fn complete_load(
         &mut self,
         request_id: RequestId,
@@ -639,13 +880,11 @@ impl VirtualSheet {
     ) {
         self.in_flight_read_batches.remove(&request_id);
         for loaded in chunks {
-            if self.in_flight_reads.get(&loaded.key).copied() == Some(request_id) {
-                self.in_flight_reads.remove(&loaded.key);
-            }
-            if self
-                .cache
-                .peek(&loaded.key)
-                .is_some_and(CacheEntry::is_dirty)
+            if self.unreadable.contains(&loaded.key)
+                || self
+                    .cache
+                    .peek(&loaded.key)
+                    .is_some_and(CacheEntry::is_dirty)
             {
                 continue;
             }
@@ -660,14 +899,53 @@ impl VirtualSheet {
                 }
             }
         }
+        self.in_flight_reads
+            .retain(|_, in_flight| *in_flight != request_id);
         self.maintain_cache();
     }
 
-    /// Clears markers for a failed read so a later frame can retry it.
+    /// Quarantines chunks whose persisted bytes could not be decoded.
+    ///
+    /// They stay allocated (their data still exists on disk), are never
+    /// re-requested, and reject mutation until the workbook is reopened.
+    pub fn mark_unreadable(&mut self, keys: impl IntoIterator<Item = ChunkKey>) {
+        for key in keys {
+            self.in_flight_reads.remove(&key);
+            self.deferred_reads.remove(&key);
+            self.unreadable.insert(key);
+        }
+    }
+
+    /// Returns the number of quarantined chunks.
+    #[must_use]
+    pub fn unreadable_chunk_count(&self) -> usize {
+        self.unreadable.len()
+    }
+
+    /// Defers the keys of a failed read batch until [`Self::retry_deferred_loads`].
     pub fn fail_load(&mut self, request_id: RequestId) {
         self.in_flight_read_batches.remove(&request_id);
-        self.in_flight_reads
-            .retain(|_, in_flight| *in_flight != request_id);
+        let failed = self
+            .in_flight_reads
+            .iter()
+            .filter(|(_, in_flight)| **in_flight == request_id)
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        for key in failed {
+            self.in_flight_reads.remove(&key);
+            self.deferred_reads.insert(key);
+        }
+    }
+
+    /// Returns whether failed reads are waiting for a retry.
+    #[must_use]
+    pub fn has_deferred_loads(&self) -> bool {
+        !self.deferred_reads.is_empty()
+    }
+
+    /// Makes deferred reads eligible for the next [`Self::plan_region`].
+    pub fn retry_deferred_loads(&mut self) {
+        self.deferred_reads.clear();
     }
 
     /// Snapshots dirty chunks and metadata, coalescing generations already sent.
@@ -675,16 +953,17 @@ impl VirtualSheet {
         if self.open_state == OpenState::Opening {
             return None;
         }
-        let keys = self.cache.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        let mut keys = self.dirty_keys.iter().copied().collect::<Vec<_>>();
+        keys.sort_unstable();
         let mut chunks = Vec::new();
         for key in keys {
+            if chunks.len() == MAX_WRITE_BATCH_CHUNKS {
+                break;
+            }
             let Some(entry) = self.cache.peek_mut(&key) else {
                 continue;
             };
-            if entry.is_dirty()
-                && entry.write_in_flight.is_none()
-                && chunks.len() < MAX_WRITE_BATCH_CHUNKS
-            {
+            if entry.is_dirty() && entry.write_in_flight.is_none() {
                 entry.write_in_flight = Some(entry.generation);
                 chunks.push(ChunkWriteSnapshot {
                     key,
@@ -714,6 +993,7 @@ impl VirtualSheet {
                     .map(|snapshot| (snapshot.key, snapshot.generation))
                     .collect(),
                 metadata_generation,
+                restore_point: metadata.as_ref().map(|snapshot| snapshot.active_cell),
             },
         );
         Some(WritebackPlan {
@@ -731,11 +1011,13 @@ impl VirtualSheet {
         let mut empty_entries = Vec::new();
         for (key, generation) in pending.chunks {
             let mut remove_directory = false;
+            let mut clean = false;
             if let Some(entry) = self.cache.peek_mut(&key) {
                 if entry.write_in_flight == Some(generation) {
                     entry.write_in_flight = None;
                 }
                 entry.persisted_generation = entry.persisted_generation.max(generation);
+                clean = !entry.is_dirty();
                 if entry.generation == generation {
                     if entry.data.is_empty() {
                         remove_directory = true;
@@ -744,6 +1026,9 @@ impl VirtualSheet {
                         self.directory.insert(key);
                     }
                 }
+            }
+            if clean {
+                self.dirty_keys.remove(&key);
             }
             if remove_directory {
                 self.directory.remove(&key);
@@ -757,6 +1042,9 @@ impl VirtualSheet {
                 self.metadata_write_in_flight = None;
             }
             self.persisted_metadata_generation = self.persisted_metadata_generation.max(generation);
+            if let Some(restore_point) = pending.restore_point {
+                self.persisted_restore_point = restore_point;
+            }
         }
         self.maintain_cache();
     }
@@ -788,7 +1076,40 @@ impl VirtualSheet {
         self.metadata_generation != self.persisted_metadata_generation
             || self.metadata_write_in_flight.is_some()
             || !self.pending_writes.is_empty()
-            || self.cache.iter().any(|(_, entry)| entry.is_dirty())
+            || !self.dirty_keys.is_empty()
+    }
+
+    /// Returns whether [`Self::take_writeback_plan`] would produce a plan now:
+    /// some dirty chunk or metadata has no write in flight.
+    #[must_use]
+    pub fn has_submittable_writeback(&self) -> bool {
+        (self.metadata_generation != self.persisted_metadata_generation
+            && self.metadata_write_in_flight.is_none())
+            || self.dirty_keys.iter().any(|key| {
+                self.cache
+                    .peek(key)
+                    .is_some_and(|entry| entry.is_dirty() && entry.write_in_flight.is_none())
+            })
+    }
+
+    /// Returns whether any dirty generation is not covered by an in-flight
+    /// write, including generations blocked behind an older in-flight write.
+    #[must_use]
+    pub fn has_unsubmitted_writeback(&self) -> bool {
+        (self.metadata_generation != self.persisted_metadata_generation
+            && self.metadata_write_in_flight != Some(self.metadata_generation))
+            || self.dirty_keys.iter().any(|key| {
+                self.cache.peek(key).is_some_and(|entry| {
+                    entry.is_dirty() && entry.write_in_flight != Some(entry.generation)
+                })
+            })
+    }
+
+    /// Returns whether decoded bytes exceed the cache budget. Dirty chunks
+    /// cannot be evicted, so owners should write back promptly when true.
+    #[must_use]
+    pub const fn is_over_budget(&self) -> bool {
+        self.resident_bytes > self.cache_config.max_estimated_decoded_bytes
     }
 
     /// Allocates an explicit flush id without waiting for storage.
@@ -803,16 +1124,23 @@ impl VirtualSheet {
     }
 
     /// Rejects new edits while the controller persists and flushes for close.
+    ///
+    /// A moved restore point is folded into the close-time metadata write.
     pub fn begin_closing(&mut self) -> Result<(), SheetError> {
         self.ensure_open()?;
-        let chunks = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| entry.is_dirty())
-            .map(|(key, entry)| ChunkWriteSnapshot {
-                key: *key,
-                generation: entry.generation,
-                data: Arc::clone(&entry.data),
+        if self.restore_point != self.persisted_restore_point {
+            self.mark_metadata_dirty()?;
+        }
+        let mut keys = self.dirty_keys.iter().copied().collect::<Vec<_>>();
+        keys.sort_unstable();
+        let chunks = keys
+            .into_iter()
+            .filter_map(|key| {
+                self.cache.peek(&key).map(|entry| ChunkWriteSnapshot {
+                    key,
+                    generation: entry.generation,
+                    data: Arc::clone(&entry.data),
+                })
             })
             .collect();
         let metadata_generation = (self.metadata_generation != self.persisted_metadata_generation)
@@ -856,6 +1184,7 @@ impl VirtualSheet {
                         write_in_flight: None,
                     },
                 );
+                self.dirty_keys.insert(snapshot.key);
                 if is_empty {
                     self.directory.remove(&snapshot.key);
                 } else {
@@ -886,7 +1215,7 @@ impl VirtualSheet {
         WorkbookMetadataSnapshot {
             generation: self.metadata_generation,
             chunk_shape: self.chunk_shape,
-            active_cell: self.active_cell,
+            active_cell: self.restore_point,
             populated_cell_count: self.populated_cell_count,
             default_row_height: self.dimensions.rows().default_size(),
             default_column_width: self.dimensions.columns().default_size(),
@@ -915,13 +1244,10 @@ impl VirtualSheet {
             evictions: self.evictions,
             resident_chunks: self.cache.len(),
             resident_bytes: self.resident_bytes,
-            dirty_chunks: self
-                .cache
-                .iter()
-                .filter(|(_, entry)| entry.is_dirty())
-                .count(),
+            dirty_chunks: self.dirty_keys.len(),
             in_flight_reads: self.in_flight_reads.len(),
             in_flight_writes: self.pending_writes.len(),
+            unreadable_chunks: self.unreadable.len(),
         }
     }
 
@@ -943,7 +1269,11 @@ impl VirtualSheet {
     }
 
     fn ensure_resident_for_mutation(&self, key: ChunkKey) -> Result<(), SheetError> {
-        if self.directory.contains(&key) && self.cache.peek(&key).is_none() {
+        if self.cache.contains(&key) {
+            Ok(())
+        } else if self.unreadable.contains(&key) {
+            Err(SheetError::ChunkUnreadable(key))
+        } else if self.directory.contains(&key) {
             Err(SheetError::ChunkNotReady(key))
         } else {
             Ok(())
@@ -981,6 +1311,7 @@ impl VirtualSheet {
         if let Some(entry) = self.cache.pop(&key) {
             self.resident_bytes = self.resident_bytes.saturating_sub(entry.estimated_bytes);
         }
+        self.dirty_keys.remove(&key);
     }
 
     fn maintain_cache(&mut self) {
@@ -993,7 +1324,7 @@ impl VirtualSheet {
                 break;
             };
             let protected = self.pinned_keys.contains(&key)
-                || self.interaction_pins.contains(&key)
+                || self.interaction_pins.contains_key(&key)
                 || entry.is_dirty()
                 || entry.write_in_flight.is_some();
             if protected {
@@ -1003,6 +1334,10 @@ impl VirtualSheet {
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
+    }
+
+    fn document_changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn mark_metadata_dirty(&mut self) -> Result<(), SheetError> {
@@ -1032,10 +1367,6 @@ impl SheetView for VirtualSheet {
         self.cache.peek(&key)?.data.cell(local)
     }
 
-    fn active_cell(&self) -> CellPosition {
-        self.active_cell
-    }
-
     fn row_height(&self, row: u64) -> f32 {
         self.dimensions.row_height(row)
     }
@@ -1051,6 +1382,15 @@ struct ChunkBounds {
     end_row: u64,
     start_column: u64,
     end_column: u64,
+}
+
+impl ChunkBounds {
+    const fn contains(self, key: ChunkKey) -> bool {
+        key.row_block >= self.start_row
+            && key.row_block <= self.end_row
+            && key.column_block >= self.start_column
+            && key.column_block <= self.end_column
+    }
 }
 
 fn chunk_bounds(shape: ChunkShape, region: CellRegion) -> ChunkBounds {
@@ -1094,21 +1434,13 @@ fn collect_keys(bounds: ChunkBounds, limit: usize) -> Vec<ChunkKey> {
     keys
 }
 
-fn move_axis(current: u64, delta: i64) -> u64 {
-    if delta >= 0 {
-        current.saturating_add(delta as u64).min(u64::MAX - 1)
-    } else {
-        current.saturating_sub(delta.unsigned_abs())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use crate::{
-        CacheConfig, Cell, CellAvailability, CellPosition, CellRegion, CellValue, ChunkKey,
-        ChunkShape, DecodedChunk, LoadedChunk, LocalCellPosition, SheetError, SheetView,
+        CacheConfig, Cell, CellAvailability, CellChange, CellPosition, CellRegion, CellValue,
+        ChunkKey, ChunkShape, DecodedChunk, LoadedChunk, LocalCellPosition, SheetError, SheetView,
         VirtualSheet,
     };
 
@@ -1377,17 +1709,13 @@ mod tests {
     #[test]
     fn stale_metadata_acknowledgement_keeps_newer_metadata_dirty() {
         let mut sheet = VirtualSheet::new(config(1024 * 1024));
-        sheet
-            .set_active_cell(CellPosition::new(1, 0))
-            .expect("first metadata edit");
+        sheet.set_row_height(1, 30.0).expect("first metadata edit");
         let first = sheet.take_writeback_plan().expect("metadata write");
         assert_eq!(
             first.metadata.as_ref().map(|metadata| metadata.generation),
             Some(1)
         );
-        sheet
-            .set_active_cell(CellPosition::new(2, 0))
-            .expect("newer metadata edit");
+        sheet.set_row_height(2, 31.0).expect("newer metadata edit");
 
         sheet.acknowledge_write(first.request_id);
         let second = sheet
@@ -1431,11 +1759,9 @@ mod tests {
     }
 
     #[test]
-    fn open_snapshot_reconstructs_active_cell_dimensions_and_directory() {
+    fn open_snapshot_reconstructs_restore_point_dimensions_and_directory() {
         let mut source = VirtualSheet::new(config(1024 * 1024));
-        source
-            .set_active_cell(CellPosition::new(5_000_000, 70))
-            .expect("active cell");
+        source.set_restore_point(CellPosition::new(5_000_000, 70));
         source.set_row_height(5_000_000, 31.0).expect("row size");
         source.set_column_width(70, 155.0).expect("column size");
         let mutation = source
@@ -1447,7 +1773,7 @@ mod tests {
         reopened
             .install_opened(Some(snapshot), [mutation.chunk_key])
             .expect("metadata validates");
-        assert_eq!(reopened.active_cell(), CellPosition::new(5_000_000, 70));
+        assert_eq!(reopened.restore_point(), CellPosition::new(5_000_000, 70));
         assert_eq!(reopened.row_height(5_000_000), 31.0);
         assert_eq!(reopened.column_width(70), 155.0);
         assert_eq!(reopened.populated_cell_count(), 1);
@@ -1455,6 +1781,223 @@ mod tests {
             reopened.availability(CellPosition::new(5_000_000, 70)),
             CellAvailability::Loading(key) if key == mutation.chunk_key
         ));
+    }
+
+    #[test]
+    fn moving_the_restore_point_never_schedules_a_write() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        let before = sheet.revision();
+        for row in 0..100 {
+            sheet.set_restore_point(CellPosition::new(row, 3));
+        }
+        assert_eq!(sheet.revision(), before);
+        assert!(!sheet.has_pending_writeback());
+        assert!(sheet.take_writeback_plan().is_none());
+    }
+
+    #[test]
+    fn restore_point_rides_along_with_the_next_metadata_write() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        sheet.set_restore_point(CellPosition::new(9, 4));
+        sheet.set_column_width(4, 150.0).expect("width");
+        let plan = sheet.take_writeback_plan().expect("metadata write");
+        assert_eq!(
+            plan.metadata.map(|metadata| metadata.active_cell),
+            Some(CellPosition::new(9, 4))
+        );
+    }
+
+    #[test]
+    fn closing_persists_a_moved_restore_point_exactly_once() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        sheet.set_restore_point(CellPosition::new(40, 2));
+        sheet.begin_closing().expect("closing starts");
+        let plan = sheet
+            .take_writeback_plan()
+            .expect("close writes view state");
+        assert_eq!(
+            plan.metadata.map(|metadata| metadata.active_cell),
+            Some(CellPosition::new(40, 2))
+        );
+        sheet.acknowledge_write(plan.request_id);
+        assert!(!sheet.has_pending_writeback());
+
+        let mut unchanged = VirtualSheet::new(config(1024 * 1024));
+        unchanged.begin_closing().expect("closing starts");
+        assert!(unchanged.take_writeback_plan().is_none());
+    }
+
+    #[test]
+    fn revision_counts_document_mutations_only() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        let start = sheet.revision();
+        sheet
+            .commit_input(CellPosition::new(0, 0), "a")
+            .expect("edit");
+        let after_edit = sheet.revision();
+        assert!(after_edit > start);
+        sheet
+            .commit_input(CellPosition::new(7, 7), "")
+            .expect("no-op clear");
+        assert_eq!(sheet.revision(), after_edit);
+        sheet.set_row_height(3, 40.0).expect("height");
+        assert!(sheet.revision() > after_edit);
+    }
+
+    #[test]
+    fn interaction_pins_are_reference_counted() {
+        let position = CellPosition::new(0, 0);
+        let key = ChunkKey::new(0, 0);
+        let mut sheet = VirtualSheet::new(config(0));
+        sheet.directory.insert(key);
+        sheet.insert_clean_entry_arc(key, decoded(LocalCellPosition::new(0, 0), "shared"));
+        sheet.pin_cell(position).expect("editor pin");
+        sheet.pin_cell(position).expect("pending action pin");
+        let _ = sheet.plan_region(one_cell_region(CellPosition::new(5_000_000, 0)), 2);
+
+        sheet.unpin_cell(position);
+        assert!(sheet.cache.peek(&key).is_some(), "one pin is still held");
+        sheet.unpin_cell(position);
+        assert!(sheet.cache.peek(&key).is_none());
+    }
+
+    #[test]
+    fn unreadable_chunk_is_quarantined_instead_of_treated_as_empty() {
+        let position = CellPosition::new(5_000_000, 0);
+        let key = ChunkShape::default().address(position).0;
+        let mut sheet = VirtualSheet::opening(config(1024 * 1024));
+        sheet.install_opened(None, [key]).expect("opens");
+        let (_, plan) = sheet.plan_region(one_cell_region(position), 1);
+        let plan = plan.expect("load planned");
+
+        sheet.mark_unreadable([key]);
+        sheet.complete_load(plan.request_id, plan.view_epoch, []);
+
+        assert_eq!(sheet.unreadable_chunk_count(), 1);
+        assert!(matches!(
+            sheet.availability(position),
+            CellAvailability::Unreadable(found) if found == key
+        ));
+        assert!(matches!(
+            sheet.commit_input(position, "would overwrite"),
+            Err(SheetError::ChunkUnreadable(found)) if found == key
+        ));
+        let (stats, again) = sheet.plan_region(one_cell_region(position), 2);
+        assert!(again.is_none(), "an unreadable chunk is never re-requested");
+        assert!(!stats.ready);
+        assert!(sheet.take_writeback_plan().is_none());
+    }
+
+    #[test]
+    fn failed_batch_waits_for_an_explicit_retry() {
+        let position = CellPosition::new(0, 0);
+        let key = ChunkKey::new(0, 0);
+        let mut sheet = VirtualSheet::opening(config(1024 * 1024));
+        sheet.install_opened(None, [key]).expect("opens");
+        let (_, plan) = sheet.plan_region(one_cell_region(position), 1);
+        sheet.fail_load(plan.expect("load planned").request_id);
+
+        let (_, deferred) = sheet.plan_region(one_cell_region(position), 1);
+        assert!(deferred.is_none(), "no hot retry loop after a failure");
+        assert!(sheet.has_deferred_loads());
+
+        sheet.retry_deferred_loads();
+        let (_, retried) = sheet.plan_region(one_cell_region(position), 1);
+        assert_eq!(retried.expect("retry planned").keys, vec![key]);
+    }
+
+    #[test]
+    fn batch_changes_apply_all_or_nothing() {
+        let ready = CellPosition::new(0, 0);
+        let loading = CellPosition::new(5_000_000, 0);
+        let loading_key = ChunkShape::default().address(loading).0;
+        let mut sheet = VirtualSheet::opening(config(1024 * 1024));
+        sheet.install_opened(None, [loading_key]).expect("opens");
+        let changes = vec![
+            CellChange::set(ready, text("one")),
+            CellChange::set(loading, text("two")),
+        ];
+
+        assert_eq!(
+            sheet.chunks_requiring_load(changes.iter().map(|change| change.position)),
+            vec![loading_key]
+        );
+        assert!(matches!(
+            sheet.apply_changes(&changes),
+            Err(SheetError::ChunkNotReady(found)) if found == loading_key
+        ));
+        assert_eq!(sheet.cell(ready), None, "nothing was applied");
+
+        let (_, plan) = sheet.plan_region(one_cell_region(loading), 1);
+        sheet.complete_load(
+            plan.expect("load").request_id,
+            1,
+            [LoadedChunk {
+                key: loading_key,
+                data: Some(decoded(
+                    ChunkShape::default().address(loading).1,
+                    "persisted",
+                )),
+            }],
+        );
+        let inverse = sheet.apply_changes(&changes).expect("all chunks ready");
+        assert_eq!(sheet.cell(ready), Some(&text("one")));
+        assert_eq!(sheet.cell(loading), Some(&text("two")));
+        assert_eq!(
+            inverse,
+            vec![
+                CellChange::set(loading, text("persisted")),
+                CellChange::clear(ready),
+            ]
+        );
+        sheet.apply_changes(&inverse).expect("inverse applies");
+        assert_eq!(sheet.cell(ready), None);
+        assert_eq!(sheet.cell(loading), Some(&text("persisted")));
+    }
+
+    #[test]
+    fn region_scan_finds_populated_cells_in_allocated_chunks_only() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        for position in [
+            CellPosition::new(1, 1),
+            CellPosition::new(4_100, 1),
+            CellPosition::new(9_000_000, 9_000_000),
+        ] {
+            sheet.commit_input(position, "x").expect("edit");
+        }
+        let region = CellRegion::new(0, 5_000, 0, u64::MAX).expect("tall wide region");
+        assert_eq!(
+            sheet.allocated_chunks_in(region),
+            vec![ChunkKey::new(0, 0), ChunkKey::new(1, 0)]
+        );
+        assert_eq!(
+            sheet.populated_cells_in(region).expect("resident"),
+            vec![CellPosition::new(1, 1), CellPosition::new(4_100, 1)]
+        );
+    }
+
+    #[test]
+    fn writeback_state_distinguishes_submittable_from_blocked_generations() {
+        let position = CellPosition::new(0, 0);
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        assert!(!sheet.has_submittable_writeback());
+        assert!(!sheet.has_unsubmitted_writeback());
+
+        sheet.commit_input(position, "one").expect("edit");
+        assert!(sheet.has_submittable_writeback());
+        let first = sheet.take_writeback_plan().expect("write");
+        assert!(!sheet.has_submittable_writeback());
+        assert!(!sheet.has_unsubmitted_writeback());
+
+        sheet.commit_input(position, "two").expect("newer edit");
+        assert!(
+            !sheet.has_submittable_writeback(),
+            "the chunk and metadata already have writes in flight"
+        );
+        assert!(sheet.has_unsubmitted_writeback());
+
+        sheet.acknowledge_write(first.request_id);
+        assert!(sheet.has_submittable_writeback());
     }
 
     #[test]

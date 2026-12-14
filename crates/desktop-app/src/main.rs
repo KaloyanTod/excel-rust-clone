@@ -12,6 +12,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Infinite Streaming Spreadsheet")
             .with_inner_size([1100.0, 720.0])
@@ -23,4 +24,25 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(SpreadsheetApp::new(cc)?))),
     )
+}
+
+/// Prefers DX12 on Windows, where some Vulkan drivers crashed, unless
+/// `WGPU_BACKEND` selects a backend explicitly.
+#[cfg(target_os = "windows")]
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
+
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    if wgpu::Backends::from_env().is_none() {
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    }
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..WgpuConfiguration::default()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    eframe::egui_wgpu::WgpuConfiguration::default()
 }

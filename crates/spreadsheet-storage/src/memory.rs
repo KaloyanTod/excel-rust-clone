@@ -16,8 +16,8 @@ use std::{
 use spreadsheet_core::{ChunkKey, DecodedChunk};
 
 use crate::{
-    ChunkWriteAcknowledgement, LoadResult, LoadedChunk, OpenResult, OpenedWorkbook, StorageCommand,
-    StorageError, StorageEvent, StoragePort, StorageSubmitError, WriteResult,
+    ChunkWriteAcknowledgement, LoadResult, LoadedBatch, LoadedChunk, OpenResult, OpenedWorkbook,
+    StorageCommand, StorageError, StorageEvent, StoragePort, StorageSubmitError, WriteResult,
 };
 
 /// Failure and delay controls for deterministic controller tests.
@@ -104,7 +104,10 @@ impl MemoryStorage {
                             on_event(StorageEvent::ChunksLoaded(LoadResult {
                                 request_id,
                                 view_epoch,
-                                result: Ok(loaded),
+                                result: Ok(LoadedBatch {
+                                    chunks: loaded,
+                                    unreadable: Vec::new(),
+                                }),
                             }));
                         }
                         StorageCommand::WriteChunks {
@@ -256,7 +259,7 @@ mod tests {
             .expect("load submits");
         match completions.recv_timeout(Duration::from_secs(2)) {
             Ok(StorageEvent::ChunksLoaded(result)) => {
-                let loaded = result.result.expect("load succeeds");
+                let loaded = result.result.expect("load succeeds").chunks;
                 assert_eq!(result.request_id, 11);
                 assert_eq!(result.view_epoch, 42);
                 assert_eq!(loaded.len(), 1);

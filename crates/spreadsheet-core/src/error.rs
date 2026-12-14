@@ -44,6 +44,10 @@ pub enum SheetError {
     #[error("chunk {0:?} must be loaded before mutation")]
     ChunkNotReady(ChunkKey),
 
+    /// Persisted data exists but could not be decoded; it is read-only.
+    #[error("chunk {0:?} could not be read and is read-only until the workbook is reopened")]
+    ChunkUnreadable(ChunkKey),
+
     /// The workbook directory and metadata are not ready.
     #[error("workbook is not open")]
     WorkbookNotOpen,

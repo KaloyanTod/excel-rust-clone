@@ -10,10 +10,11 @@ mod cell;
 mod chunk;
 mod dimensions;
 mod error;
+mod selection;
 mod sheet;
 mod virtual_sheet;
 
-pub use cell::{Cell, CellPosition, CellValue, ColumnIndex, RowIndex};
+pub use cell::{Cell, CellPosition, CellValue, ColumnIndex, RowIndex, format_general_number};
 pub use chunk::{
     CellRegion, ChunkDirectory, ChunkKey, ChunkShape, DEFAULT_CHUNK_COLUMNS, DEFAULT_CHUNK_ROWS,
     DecodedChunk, LocalCellPosition,
@@ -22,9 +23,10 @@ pub use dimensions::{
     AxisDimensions, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, DimensionAxis, SheetDimensions,
 };
 pub use error::SheetError;
+pub use selection::Selection;
 pub use sheet::{Sheet, SheetView};
 pub use virtual_sheet::{
-    CacheConfig, CellAvailability, ChunkCacheStats, ChunkWriteSnapshot, FlushId, LoadPlan,
-    LoadedChunk, MutationOutcome, PrepareRegionStats, RequestId, VirtualSheet,
+    CacheConfig, CellAvailability, CellChange, ChunkCacheStats, ChunkWriteSnapshot, FlushId,
+    LoadPlan, LoadedChunk, MutationOutcome, PrepareRegionStats, RequestId, VirtualSheet,
     WorkbookMetadataSnapshot, WritebackPlan,
 };
