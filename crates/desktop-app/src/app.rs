@@ -530,7 +530,7 @@ impl SpreadsheetApp {
                 ui.separator();
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("{} unreadable blocks", stats.unreadable_chunks),
+                    format!("{} unreadable chunks", stats.unreadable_chunks),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -1,5 +1,5 @@
-//! The workbook session: everything between user intent and storage that
-//! does not depend on a GUI toolkit.
+//! [`WorkbookSession`] and its configuration: workbook behavior that does not
+//! depend on a GUI toolkit.
 
 use std::time::{Duration, Instant};
 
@@ -128,7 +128,7 @@ enum Readiness {
 ///
 /// It owns the paged [`VirtualSheet`], selection, editing state, undo history
 /// and the storage protocol (debounced writeback, retry backoff, close). A
-/// GUI forwards user intent to its methods, drains storage events into
+/// GUI calls its methods in response to input, drains storage events into
 /// [`Self::handle_storage_event`], and calls [`Self::poll`] every frame.
 pub struct WorkbookSession {
     sheet: VirtualSheet,
@@ -799,7 +799,7 @@ impl WorkbookSession {
         let keys = self.sheet.allocated_chunks_in(region);
         if keys.len() > self.config.max_range_chunks {
             self.status = format!(
-                "The selection spans {} stored blocks; clear at most {} at a time",
+                "The selection spans {} stored chunks; clear at most {} at a time",
                 keys.len(),
                 self.config.max_range_chunks
             );
@@ -883,7 +883,12 @@ impl WorkbookSession {
                 };
                 self.sync_buffer();
             }
-            Err(error) => self.status = format!("Could not undo: {error}"),
+            Err(error) => {
+                self.status = match direction {
+                    Direction::Undo => format!("Could not undo: {error}"),
+                    Direction::Redo => format!("Could not redo: {error}"),
+                };
+            }
         }
     }
 

@@ -369,7 +369,7 @@ fn paint_cell_text(
     }
 }
 
-/// Extends overflowing text across empty neighbors, as spreadsheets do.
+/// Extends overflowing text across empty neighbors, as Excel does.
 fn spill_extent(
     sheet: &dyn SheetView,
     row: u64,

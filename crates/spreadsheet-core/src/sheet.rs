@@ -18,9 +18,10 @@ pub trait SheetView {
 
 /// Fully resident compatibility wrapper used by focused model/input tests.
 ///
-/// The desktop application owns [`VirtualSheet`] directly. This wrapper keeps
-/// the small synchronous API useful for callers that deliberately need no
-/// persistence, while using the same sparse chunk implementation underneath.
+/// The workbook session in `spreadsheet-session` owns [`VirtualSheet`]
+/// directly. This wrapper keeps the small synchronous API useful for callers
+/// that deliberately need no persistence, while using the same sparse chunk
+/// implementation underneath.
 #[derive(Debug)]
 pub struct Sheet {
     inner: VirtualSheet,

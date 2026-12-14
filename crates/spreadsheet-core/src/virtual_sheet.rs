@@ -136,8 +136,8 @@ pub struct WorkbookMetadataSnapshot {
     /// UI-side dirty generation; codecs intentionally do not serialize it.
     pub generation: u64,
     pub chunk_shape: ChunkShape,
-    /// Selection restore point. It is view state: it rides along with
-    /// document metadata writes and is persisted on close, never on its own.
+    /// Selection restore point. It is view state: it is written only as part
+    /// of document metadata writes and on close.
     pub active_cell: CellPosition,
     pub populated_cell_count: u64,
     pub default_row_height: f32,
@@ -415,7 +415,7 @@ impl VirtualSheet {
     }
 
     /// Records where the selection should reopen. This never schedules a write
-    /// by itself; the value rides along with the next metadata write and is
+    /// by itself; the value is included in the next metadata write and is
     /// persisted on close.
     pub fn set_restore_point(&mut self, position: CellPosition) {
         self.restore_point = CellPosition::new(

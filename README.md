@@ -10,9 +10,9 @@ application.
   plans, dirty state, stale-completion rules, selection, and atomic multi-cell change batches.
   It has no UI or graphics dependencies.
 - `spreadsheet-storage` owns codecs and the worker-thread redb backend.
-- `spreadsheet-session` owns everything between user intent and storage that does not depend on
-  a GUI toolkit: selection, editing and deferred interactions, undo/redo, debounced writeback,
-  retry backoff, load-failure quarantine, and the close protocol. It is tested without a window.
+- `spreadsheet-session` owns the workbook behavior that does not depend on a GUI toolkit:
+  selection, editing and deferred interactions, undo/redo, debounced writeback, retry backoff,
+  load-failure quarantine, and the close protocol. It is tested without a window.
 - `spreadsheet-renderer` owns the logical viewport, zoom, hit testing, and painting the visible
   grid with egui shapes.
 - `desktop-app` is a thin eframe shell: it maps input to session commands, drains storage events,
@@ -25,11 +25,11 @@ spreadsheet-core <- spreadsheet-storage <- spreadsheet-session <- desktop-app
 ```
 
 The grid is drawn with egui's painter: backgrounds, grid lines, and header borders form one
-pixel-snapped mesh, the selection border a second one, and text uses egui's fonts and galley
-cache. The in-cell editor and the grid therefore share one font and one set of metrics, and text
-can be measured wherever layout needs it. Painting reads only resident cells through `SheetView`
-and never touches storage. Storage completions post to a standard channel and call
-`egui::Context::request_repaint`.
+pixel-snapped mesh, the selection border a second one, and text uses egui's fonts and galley cache.
+The in-cell editor and the grid therefore share one font and one set of metrics, and the painter can
+measure text before placing it, which the overflow and `###` rules depend on. Painting reads only
+resident cells through `SheetView` and never touches storage. Storage completions post to a standard
+channel and call `egui::Context::request_repaint`.
 
 ## Build and run
 
@@ -75,10 +75,10 @@ aligns left and spills into empty neighbors; a number that does not fit its colu
 ## Persistence
 
 - Document changes (cells and dimensions) are written after 400 ms of quiet, or at most 2 s after
-  the first unsaved change while edits keep arriving. Selection is view state: it is saved as a
-  restore point with the next document write and on close, never on its own.
-- A failed write or read batch is retried with exponential backoff (250 ms doubling to 10 s),
-  never in a tight loop.
+  the first unsaved change while edits keep arriving. Moving the selection writes nothing; the
+  active cell is saved with the next document write and on close, so the workbook reopens there.
+- A failed write or read batch is retried after a delay that starts at 250 ms and doubles up to
+  10 s.
 - A chunk whose stored bytes cannot be decoded is quarantined: the rest of its batch still loads,
   it is never treated as empty or overwritten, and edits that touch it are refused.
 - Closing freezes edits, writes every dirty generation, issues a durability barrier, and stops the
