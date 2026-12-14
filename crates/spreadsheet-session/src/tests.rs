@@ -6,8 +6,8 @@ use std::{
 };
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, LoadedChunk,
-    LocalCellPosition, SHEET_ROWS, SheetView,
+    CacheConfig, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, ErrorKind,
+    LoadedChunk, LocalCellPosition, SHEET_ROWS, SheetView,
 };
 use spreadsheet_storage::{
     LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
@@ -758,4 +758,38 @@ fn deletes_that_leave_undo_history_are_reclaimed_in_the_background() {
     );
     assert_eq!(cell(&session, 4, 0), Some(&text("kept")));
     assert!(!session.sheet().has_reclaim_work());
+}
+
+#[test]
+fn the_editor_keeps_the_apostrophe_on_text_that_looks_like_another_type() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "'123");
+    assert_eq!(session.sheet().cell(A1), Some(&text("123")));
+    session.select(A1);
+    assert_eq!(session.edit_buffer(), "'123");
+    session.begin_edit(EditTarget::Cell, None);
+    assert_eq!(session.edit_buffer(), "'123");
+    assert!(session.commit_edit(false));
+    assert_eq!(
+        session.sheet().cell(A1),
+        Some(&text("123")),
+        "committing the shown text keeps it text"
+    );
+}
+
+#[test]
+fn typed_booleans_and_errors_are_stored_as_values() {
+    let (mut session, _recorder, _) = open(&[]);
+    type_into(&mut session, A1, "true");
+    type_into(&mut session, B2, "#n/a");
+    assert_eq!(
+        session.sheet().cell(A1),
+        Some(&Cell::new(CellValue::Bool(true)))
+    );
+    assert_eq!(
+        session.sheet().cell(B2),
+        Some(&Cell::new(CellValue::Error(ErrorKind::NotAvailable)))
+    );
+    session.select(A1);
+    assert_eq!(session.edit_buffer(), "TRUE");
 }

@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod aggregate;
 mod axis;
 mod cell;
 mod chunk;
@@ -15,10 +16,11 @@ mod selection;
 mod sheet;
 mod virtual_sheet;
 
+pub use aggregate::{ChunkTotals, ColumnTotals, NeumaierSum, RangeAggregate, RangeTotals};
 pub use axis::{AxisLayout, AxisMap, AxisRun, IdRange, Segment};
 pub use cell::{
-    Cell, CellId, CellPosition, CellValue, ColumnIndex, RowIndex, SHEET_COLUMNS, SHEET_ROWS,
-    format_general_number,
+    Cell, CellId, CellPosition, CellValue, ColumnIndex, ErrorKind, RowIndex, SHEET_COLUMNS,
+    SHEET_ROWS, format_general_number,
 };
 pub use chunk::{
     CellRegion, ChunkDirectory, ChunkKey, ChunkShape, ChunkSummary, DEFAULT_CHUNK_COLUMNS,

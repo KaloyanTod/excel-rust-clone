@@ -7,9 +7,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     mem::size_of,
+    sync::Arc,
 };
 
-use crate::{Cell, CellId, CellPosition, CellValue, SheetError};
+use crate::{Cell, CellId, CellPosition, CellValue, ChunkTotals, SheetError};
 
 /// Logical rows in the settled default chunk shape.
 pub const DEFAULT_CHUNK_ROWS: u32 = 4096;
@@ -320,7 +321,7 @@ impl DecodedChunk {
 fn text_capacity(cell: &Cell) -> usize {
     match &cell.value {
         CellValue::Text(text) => text.capacity(),
-        CellValue::Number(_) => 0,
+        CellValue::Number(_) | CellValue::Bool(_) | CellValue::Error(_) => 0,
     }
 }
 
@@ -383,10 +384,29 @@ impl ChunkSummary {
 }
 
 /// UI-side directory of chunks known to have persisted or pending data, each
-/// with its [`ChunkSummary`]. Keys iterate in `(row_block, column_block)` order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// with its [`ChunkSummary`] and, when known, its per-column [`ChunkTotals`].
+/// Keys iterate in `(row_block, column_block)` order.
+///
+/// Totals describe the chunk's last persisted or loaded data. They are exact
+/// for clean chunks; dirty chunks are always resident and must be scanned.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChunkDirectory {
-    chunks: BTreeMap<ChunkKey, ChunkSummary>,
+    chunks: BTreeMap<ChunkKey, DirectoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DirectoryEntry {
+    summary: ChunkSummary,
+    totals: Option<Arc<ChunkTotals>>,
+}
+
+impl DirectoryEntry {
+    const fn new(summary: ChunkSummary) -> Self {
+        Self {
+            summary,
+            totals: None,
+        }
+    }
 }
 
 impl ChunkDirectory {
@@ -402,7 +422,10 @@ impl ChunkDirectory {
     pub fn from_keys(keys: impl IntoIterator<Item = ChunkKey>, shape: ChunkShape) -> Self {
         let whole = ChunkSummary::whole(shape);
         Self {
-            chunks: keys.into_iter().map(|key| (key, whole)).collect(),
+            chunks: keys
+                .into_iter()
+                .map(|key| (key, DirectoryEntry::new(whole)))
+                .collect(),
         }
     }
 
@@ -415,27 +438,43 @@ impl ChunkDirectory {
     /// Returns the summary recorded for `key`.
     #[must_use]
     pub fn summary(&self, key: &ChunkKey) -> Option<ChunkSummary> {
-        self.chunks.get(key).copied()
+        self.chunks.get(key).map(|entry| entry.summary)
+    }
+
+    /// Returns the stored per-column totals for `key`, if known.
+    #[must_use]
+    pub fn totals(&self, key: &ChunkKey) -> Option<&ChunkTotals> {
+        self.chunks.get(key)?.totals.as_deref()
+    }
+
+    /// Replaces the totals for a known chunk.
+    pub fn set_totals(&mut self, key: &ChunkKey, totals: Option<Arc<ChunkTotals>>) {
+        if let Some(entry) = self.chunks.get_mut(key) {
+            entry.totals = totals;
+        }
     }
 
     /// Records one more populated cell in `key`, adding the chunk if needed.
     pub fn include(&mut self, key: ChunkKey, local: LocalCellPosition) {
         self.chunks
             .entry(key)
-            .and_modify(|summary| summary.include(local))
-            .or_insert_with(|| ChunkSummary::single(local));
+            .and_modify(|entry| entry.summary.include(local))
+            .or_insert_with(|| DirectoryEntry::new(ChunkSummary::single(local)));
     }
 
     /// Records that one populated cell of `key` was cleared.
     pub fn note_cleared(&mut self, key: &ChunkKey) {
-        if let Some(summary) = self.chunks.get_mut(key) {
-            summary.cells = summary.cells.saturating_sub(1);
+        if let Some(entry) = self.chunks.get_mut(key) {
+            entry.summary.cells = entry.summary.cells.saturating_sub(1);
         }
     }
 
     /// Replaces the summary for `key`, adding the chunk if needed.
     pub fn set_summary(&mut self, key: ChunkKey, summary: ChunkSummary) {
-        let _ = self.chunks.insert(key, summary);
+        self.chunks
+            .entry(key)
+            .and_modify(|entry| entry.summary = summary)
+            .or_insert_with(|| DirectoryEntry::new(summary));
     }
 
     /// Removes a key after the matching empty generation is acknowledged.
@@ -457,7 +496,7 @@ impl ChunkDirectory {
 
     /// Iterates allocated chunks and their summaries in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&ChunkKey, &ChunkSummary)> {
-        self.chunks.iter()
+        self.chunks.iter().map(|(key, entry)| (key, &entry.summary))
     }
 
     /// Iterates allocated chunks whose row block is in `first..=last`.
@@ -468,6 +507,7 @@ impl ChunkDirectory {
     ) -> impl Iterator<Item = (&ChunkKey, &ChunkSummary)> {
         self.chunks
             .range(ChunkKey::new(first, 0)..=ChunkKey::new(last, u64::MAX))
+            .map(|(key, entry)| (key, &entry.summary))
     }
 }
 
@@ -556,7 +596,7 @@ mod tests {
             std::mem::size_of::<DecodedChunk>() + bucket_bytes,
             |total, cell| match &cell.value {
                 CellValue::Text(text) => total + text.capacity(),
-                CellValue::Number(_) => total,
+                _ => total,
             },
         )
     }

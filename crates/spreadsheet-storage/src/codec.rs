@@ -1,17 +1,25 @@
 //! Versioned deterministic persistence DTOs and guarded chunk compression.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use spreadsheet_core::{
     AxisLayout, AxisMap, AxisRun, Cell, CellPosition, CellValue, ChunkKey, ChunkShape,
-    ChunkSummary, DecodedChunk, IdRange, LocalCellPosition, SHEET_COLUMNS, SHEET_ROWS,
+    ChunkSummary, DecodedChunk, ErrorKind, IdRange, LocalCellPosition, SHEET_COLUMNS, SHEET_ROWS,
 };
 
 use crate::{StorageError, WorkbookMetadataSnapshot};
 
 const METADATA_SCHEMA_VERSION: u32 = 2;
-const CHUNK_SCHEMA_VERSION: u16 = 1;
+/// Row-oriented chunks with text and numbers only. Still decoded.
+const CHUNK_SCHEMA_V1: u16 = 1;
+/// Column-oriented chunks with a text palette. Written from now on.
+const CHUNK_SCHEMA_VERSION: u16 = 2;
+
+const KIND_NUMBER: u8 = 0;
+const KIND_TEXT: u8 = 1;
+const KIND_BOOL: u8 = 2;
+const KIND_ERROR: u8 = 3;
 const CHUNK_SUMMARY_VERSION: u8 = 1;
 const CHUNK_SUMMARY_BYTES: usize = 21;
 
@@ -116,6 +124,38 @@ impl WorkbookMetadataV2 {
             detached_columns: ranges(&metadata.detached_columns),
         }
     }
+}
+
+/// Leading field shared by every chunk version.
+#[derive(Debug, Deserialize)]
+struct ChunkHeader {
+    schema_version: u16,
+}
+
+/// One section per used column, in column order, plus a palette holding
+/// each distinct text once (in order of first appearance).
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedChunkV2 {
+    schema_version: u16,
+    texts: Vec<String>,
+    columns: Vec<ColumnSectionV2>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ColumnSectionV2 {
+    local_column: u32,
+    /// The first populated row, then the gap to each following one.
+    row_deltas: Vec<u32>,
+    /// One tag per populated row: 0 number, 1 text, 2 boolean, 3 error.
+    kinds: Vec<u8>,
+    /// Number cells, in row order.
+    numbers: Vec<f64>,
+    /// Palette indices of text cells, in row order.
+    texts: Vec<u32>,
+    /// One bit per boolean cell, least significant bit first.
+    booleans: Vec<u8>,
+    /// Error codes ([`ErrorKind::code`]) of error cells, in row order.
+    errors: Vec<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -301,33 +341,82 @@ pub fn decode_chunk_summary(bytes: &[u8], shape: ChunkShape) -> Option<ChunkSumm
     summary.fits(shape).then_some(summary)
 }
 
-/// Deterministically serializes and compresses one sparse decoded chunk.
+/// Deterministically serializes and compresses one sparse decoded chunk in
+/// the current column-oriented schema.
 pub fn encode_chunk(shape: ChunkShape, chunk: &DecodedChunk) -> Result<Vec<u8>, StorageError> {
     validate_shape(shape).map_err(StorageError::Codec)?;
     chunk
         .validate_for_shape(shape)
         .map_err(|error| StorageError::Codec(error.to_string()))?;
 
-    let mut cells = chunk
-        .iter()
-        .map(|(local, cell)| PersistedCellV1 {
-            local_row: local.row,
-            local_column: local.column,
-            value: match &cell.value {
-                CellValue::Text(text) => PersistedCellValueV1::Text(text.clone()),
+    let mut by_column = BTreeMap::<u32, Vec<(u32, &CellValue)>>::new();
+    for (local, cell) in chunk.iter() {
+        by_column
+            .entry(local.column)
+            .or_default()
+            .push((local.row, &cell.value));
+    }
+    let mut palette = HashMap::<&str, u32>::new();
+    let mut texts = Vec::<String>::new();
+    let mut columns = Vec::with_capacity(by_column.len());
+    for (local_column, mut cells) in by_column {
+        cells.sort_unstable_by_key(|(row, _)| *row);
+        let mut section = ColumnSectionV2 {
+            local_column,
+            row_deltas: Vec::with_capacity(cells.len()),
+            kinds: Vec::with_capacity(cells.len()),
+            numbers: Vec::new(),
+            texts: Vec::new(),
+            booleans: Vec::new(),
+            errors: Vec::new(),
+        };
+        let mut previous_row = None;
+        let mut boolean_count = 0_usize;
+        for (row, value) in cells {
+            section
+                .row_deltas
+                .push(previous_row.map_or(row, |previous| row - previous));
+            previous_row = Some(row);
+            match value {
                 CellValue::Number(number) => {
+                    section.kinds.push(KIND_NUMBER);
                     // Rust equality treats negative and positive zero as equal;
                     // canonicalize their otherwise different IEEE bit patterns.
-                    PersistedCellValueV1::Number(if *number == 0.0 { 0.0 } else { *number })
+                    section
+                        .numbers
+                        .push(if *number == 0.0 { 0.0 } else { *number });
                 }
-            },
-        })
-        .collect::<Vec<_>>();
-    cells.sort_by_key(|cell| (cell.local_row, cell.local_column));
+                CellValue::Text(text) => {
+                    section.kinds.push(KIND_TEXT);
+                    let index = *palette.entry(text.as_str()).or_insert_with(|| {
+                        texts.push(text.clone());
+                        u32::try_from(texts.len() - 1).expect("a chunk holds fewer than 2^32 cells")
+                    });
+                    section.texts.push(index);
+                }
+                CellValue::Bool(flag) => {
+                    section.kinds.push(KIND_BOOL);
+                    if boolean_count.is_multiple_of(8) {
+                        section.booleans.push(0);
+                    }
+                    if *flag && let Some(byte) = section.booleans.last_mut() {
+                        *byte |= 1 << (boolean_count % 8);
+                    }
+                    boolean_count += 1;
+                }
+                CellValue::Error(kind) => {
+                    section.kinds.push(KIND_ERROR);
+                    section.errors.push(kind.code());
+                }
+            }
+        }
+        columns.push(section);
+    }
 
-    let postcard = postcard::to_allocvec(&PersistedChunkV1 {
+    let postcard = postcard::to_allocvec(&PersistedChunkV2 {
         schema_version: CHUNK_SCHEMA_VERSION,
-        cells,
+        texts,
+        columns,
     })
     .map_err(|error| StorageError::Codec(error.to_string()))?;
     if postcard.len() > DEFAULT_MAX_DECOMPRESSED_CHUNK_BYTES {
@@ -394,18 +483,34 @@ pub fn decode_chunk_with_config(
             ),
         ));
     }
-    let dto: PersistedChunkV1 = postcard::from_bytes(&postcard)
-        .map_err(|error| corrupt_chunk(key, format!("malformed postcard data: {error}")))?;
-    if dto.schema_version != CHUNK_SCHEMA_VERSION {
-        return Err(corrupt_chunk(
+    let malformed =
+        |error: postcard::Error| corrupt_chunk(key, format!("malformed postcard data: {error}"));
+    let header: ChunkHeader = postcard::from_bytes(&postcard).map_err(malformed)?;
+    match header.schema_version {
+        CHUNK_SCHEMA_V1 => decode_chunk_v1(
+            key,
+            shape,
+            postcard::from_bytes(&postcard).map_err(malformed)?,
+        ),
+        CHUNK_SCHEMA_VERSION => decode_chunk_v2(
+            key,
+            shape,
+            postcard::from_bytes(&postcard).map_err(malformed)?,
+        ),
+        found => Err(corrupt_chunk(
             key,
             format!(
-                "unsupported schema version {}; supported version is {CHUNK_SCHEMA_VERSION}",
-                dto.schema_version
+                "unsupported schema version {found}; supported version is {CHUNK_SCHEMA_VERSION}"
             ),
-        ));
+        )),
     }
+}
 
+fn decode_chunk_v1(
+    key: ChunkKey,
+    shape: ChunkShape,
+    dto: PersistedChunkV1,
+) -> Result<DecodedChunk, StorageError> {
     let capacity = u64::from(shape.rows) * u64::from(shape.columns);
     let cell_count = u64::try_from(dto.cells.len())
         .map_err(|_| corrupt_chunk(key, "cell record count does not fit u64"))?;
@@ -443,6 +548,128 @@ pub fn decode_chunk_with_config(
             PersistedCellValueV1::Number(number) => CellValue::Number(number),
         };
         let _ = chunk.set_cell(local, Cell::new(value));
+    }
+    Ok(chunk)
+}
+
+fn decode_chunk_v2(
+    key: ChunkKey,
+    shape: ChunkShape,
+    dto: PersistedChunkV2,
+) -> Result<DecodedChunk, StorageError> {
+    let PersistedChunkV2 { texts, columns, .. } = dto;
+    let mut chunk = DecodedChunk::default();
+    let mut previous_column = None;
+    let mut farthest = None::<LocalCellPosition>;
+    for section in columns {
+        let column = section.local_column;
+        if column >= shape.columns {
+            return Err(corrupt_chunk(
+                key,
+                format!("column section {column} is outside shape {shape:?}"),
+            ));
+        }
+        if previous_column.is_some_and(|previous| column <= previous) {
+            return Err(corrupt_chunk(
+                key,
+                "column sections must be strictly increasing",
+            ));
+        }
+        previous_column = Some(column);
+        if section.row_deltas.is_empty() {
+            return Err(corrupt_chunk(
+                key,
+                format!("column section {column} is empty"),
+            ));
+        }
+        if section.kinds.len() != section.row_deltas.len() {
+            return Err(corrupt_chunk(
+                key,
+                format!("column {column} has a kind count that does not match its rows"),
+            ));
+        }
+        let mut counts = [0_usize; 4];
+        for kind in &section.kinds {
+            let slot = counts.get_mut(usize::from(*kind)).ok_or_else(|| {
+                corrupt_chunk(key, format!("column {column} has unknown cell kind {kind}"))
+            })?;
+            *slot += 1;
+        }
+        if counts[usize::from(KIND_NUMBER)] != section.numbers.len()
+            || counts[usize::from(KIND_TEXT)] != section.texts.len()
+            || counts[usize::from(KIND_BOOL)].div_ceil(8) != section.booleans.len()
+            || counts[usize::from(KIND_ERROR)] != section.errors.len()
+        {
+            return Err(corrupt_chunk(
+                key,
+                format!("column {column} has value arrays that do not match its kinds"),
+            ));
+        }
+
+        let mut numbers = section.numbers.into_iter();
+        let mut text_indices = section.texts.into_iter();
+        let mut errors = section.errors.into_iter();
+        let mut boolean_index = 0_usize;
+        let mut row = None::<u32>;
+        for (delta, kind) in section.row_deltas.into_iter().zip(section.kinds) {
+            let next = match row {
+                None => delta,
+                Some(_) if delta == 0 => {
+                    return Err(corrupt_chunk(key, format!("column {column} repeats a row")));
+                }
+                Some(previous) => previous
+                    .checked_add(delta)
+                    .ok_or_else(|| corrupt_chunk(key, "row offset overflows"))?,
+            };
+            if next >= shape.rows {
+                return Err(corrupt_chunk(
+                    key,
+                    format!("row {next} of column {column} is outside shape {shape:?}"),
+                ));
+            }
+            row = Some(next);
+            let value = match kind {
+                KIND_NUMBER => CellValue::Number(numbers.next().unwrap_or_default()),
+                KIND_TEXT => {
+                    let index = text_indices.next().unwrap_or(u32::MAX);
+                    let text = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| texts.get(index))
+                        .ok_or_else(|| {
+                            corrupt_chunk(key, format!("text index {index} is outside the palette"))
+                        })?;
+                    CellValue::Text(text.clone())
+                }
+                KIND_BOOL => {
+                    let byte = section.booleans[boolean_index / 8];
+                    let flag = byte & (1 << (boolean_index % 8)) != 0;
+                    boolean_index += 1;
+                    CellValue::Bool(flag)
+                }
+                _ => {
+                    let code = errors.next().unwrap_or(0);
+                    CellValue::Error(
+                        ErrorKind::from_code(code).ok_or_else(|| {
+                            corrupt_chunk(key, format!("unknown error code {code}"))
+                        })?,
+                    )
+                }
+            };
+            let local = LocalCellPosition::new(next, column);
+            let _ = chunk.set_cell(local, Cell::new(value));
+            farthest = Some(LocalCellPosition::new(
+                farthest.map_or(next, |far| far.row.max(next)),
+                column,
+            ));
+        }
+    }
+    if let Some(local) = farthest {
+        shape.global_id(key, local).map_err(|error| {
+            corrupt_chunk(
+                key,
+                format!("local position {local:?} exceeds the coordinate boundary: {error}"),
+            )
+        })?;
     }
     Ok(chunk)
 }
@@ -542,15 +769,15 @@ fn corrupt_chunk(key: ChunkKey, reason: impl Into<String>) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK_SCHEMA_VERSION, CodecConfig, PersistedCellV1, PersistedCellValueV1, PersistedChunkV1,
-        WorkbookMetadataV1, WorkbookMetadataV2, decode_chunk, decode_chunk_summary,
-        decode_chunk_with_config, decode_metadata, encode_chunk, encode_chunk_summary,
-        encode_metadata,
+        CHUNK_SCHEMA_V1, CHUNK_SCHEMA_VERSION, CodecConfig, ColumnSectionV2, PersistedCellV1,
+        PersistedCellValueV1, PersistedChunkV1, PersistedChunkV2, WorkbookMetadataV1,
+        WorkbookMetadataV2, decode_chunk, decode_chunk_summary, decode_chunk_with_config,
+        decode_metadata, encode_chunk, encode_chunk_summary, encode_metadata,
     };
     use crate::{StorageError, WorkbookMetadataSnapshot};
     use spreadsheet_core::{
         AxisMap, Cell, CellPosition, CellValue, ChunkKey, ChunkShape, ChunkSummary, DecodedChunk,
-        IdRange, LocalCellPosition, SHEET_COLUMNS, SHEET_ROWS,
+        ErrorKind, IdRange, LocalCellPosition, SHEET_COLUMNS, SHEET_ROWS,
     };
 
     fn metadata() -> WorkbookMetadataSnapshot {
@@ -697,14 +924,179 @@ mod tests {
         );
         let encoded = encode_chunk(shape, &chunk).expect("chunk encodes");
         let postcard = lz4_flex::decompress_size_prepended(&encoded).expect("valid LZ4");
-        let dto: PersistedChunkV1 =
+        let dto: PersistedChunkV2 =
             postcard::from_bytes(&postcard).expect("valid persisted chunk DTO");
-        assert_eq!(dto.cells.len(), 2);
+        assert_eq!(dto.columns.len(), 2);
         assert_eq!(decode_chunk(key, shape, &encoded), Ok(chunk));
 
         let empty = DecodedChunk::default();
         let encoded = encode_chunk(shape, &empty).expect("empty chunk encodes");
         assert_eq!(decode_chunk(key, shape, &encoded), Ok(empty));
+    }
+
+    fn mixed_chunk() -> DecodedChunk {
+        let mut chunk = DecodedChunk::default();
+        let values = [
+            ((0, 0), CellValue::Text("region".to_owned())),
+            ((1, 0), CellValue::Text("Пример 🌍".to_owned())),
+            ((2, 0), CellValue::Text("region".to_owned())),
+            ((0, 3), CellValue::Number(1.5)),
+            ((7, 3), CellValue::Number(-0.0)),
+            ((9, 3), CellValue::Bool(true)),
+            ((10, 3), CellValue::Bool(false)),
+            ((11, 3), CellValue::Bool(true)),
+            ((12, 3), CellValue::Error(ErrorKind::NotAvailable)),
+            ((4095, 63), CellValue::Error(ErrorKind::Cycle)),
+        ];
+        for ((row, column), value) in values {
+            let _ = chunk.set_cell(LocalCellPosition::new(row, column), Cell::new(value));
+        }
+        chunk
+    }
+
+    fn encoded_v2(dto: &PersistedChunkV2) -> Vec<u8> {
+        let postcard = postcard::to_allocvec(dto).expect("test DTO serializes");
+        lz4_flex::compress_prepend_size(&postcard)
+    }
+
+    fn decoded_dto(chunk: &DecodedChunk) -> PersistedChunkV2 {
+        let encoded = encode_chunk(ChunkShape::default(), chunk).expect("chunk encodes");
+        let postcard = lz4_flex::decompress_size_prepended(&encoded).expect("valid LZ4");
+        postcard::from_bytes(&postcard).expect("schema 2 DTO")
+    }
+
+    #[test]
+    fn schema_2_round_trips_every_value_type_with_a_text_palette() {
+        let key = ChunkKey::new(2, 5);
+        let shape = ChunkShape::default();
+        let chunk = mixed_chunk();
+        let encoded = encode_chunk(shape, &chunk).expect("chunk encodes");
+        assert_eq!(decode_chunk(key, shape, &encoded), Ok(chunk.clone()));
+
+        let dto = decoded_dto(&chunk);
+        assert_eq!(dto.schema_version, CHUNK_SCHEMA_VERSION);
+        assert_eq!(
+            dto.texts,
+            ["region", "Пример 🌍"],
+            "repeated text is stored once"
+        );
+        let columns = dto
+            .columns
+            .iter()
+            .map(|section| section.local_column)
+            .collect::<Vec<_>>();
+        assert_eq!(columns, [0, 3, 63]);
+        assert_eq!(
+            dto.columns[1].numbers,
+            [1.5, 0.0],
+            "negative zero is canonical"
+        );
+        assert_eq!(dto.columns[1].booleans, [0b101]);
+    }
+
+    #[test]
+    fn schema_1_chunks_still_decode() {
+        let key = ChunkKey::new(0, 0);
+        let legacy = PersistedChunkV1 {
+            schema_version: CHUNK_SCHEMA_V1,
+            cells: vec![
+                PersistedCellV1 {
+                    local_row: 3,
+                    local_column: 1,
+                    value: PersistedCellValueV1::Text("old".to_owned()),
+                },
+                PersistedCellV1 {
+                    local_row: 0,
+                    local_column: 0,
+                    value: PersistedCellValueV1::Number(2.0),
+                },
+            ],
+        };
+        let decoded = decode_chunk(key, ChunkShape::default(), &encoded_dto(&legacy))
+            .expect("schema 1 decodes");
+        assert_eq!(
+            decoded.cell(LocalCellPosition::new(3, 1)),
+            Some(&Cell::new(CellValue::Text("old".to_owned())))
+        );
+        assert_eq!(decoded.len(), 2);
+    }
+
+    #[test]
+    fn corrupt_column_sections_are_typed_corruption() {
+        let key = ChunkKey::new(0, 0);
+        let shape = ChunkShape::default();
+        let good = decoded_dto(&mixed_chunk());
+        type Corruption = Box<dyn Fn(&mut PersistedChunkV2)>;
+        let cases: Vec<(&str, Corruption)> = vec![
+            (
+                "missing number",
+                Box::new(|dto| {
+                    dto.columns[1].numbers.pop();
+                }),
+            ),
+            ("text index", Box::new(|dto| dto.columns[0].texts[0] = 9)),
+            (
+                "repeated row",
+                Box::new(|dto| dto.columns[0].row_deltas[1] = 0),
+            ),
+            (
+                "row past the shape",
+                Box::new(|dto| dto.columns[2].row_deltas[0] = 4096),
+            ),
+            (
+                "column past the shape",
+                Box::new(|dto| dto.columns[2].local_column = 64),
+            ),
+            (
+                "columns out of order",
+                Box::new(|dto| dto.columns.swap(0, 1)),
+            ),
+            (
+                "empty section",
+                Box::new(|dto| {
+                    let section = &mut dto.columns[2];
+                    section.row_deltas.clear();
+                    section.kinds.clear();
+                    section.errors.clear();
+                }),
+            ),
+            ("unknown kind", Box::new(|dto| dto.columns[0].kinds[0] = 9)),
+            (
+                "unknown error",
+                Box::new(|dto| dto.columns[2].errors[0] = 0),
+            ),
+            (
+                "missing boolean bits",
+                Box::new(|dto| dto.columns[1].booleans.clear()),
+            ),
+        ];
+        for (name, corrupt) in cases {
+            let mut dto = PersistedChunkV2 {
+                schema_version: good.schema_version,
+                texts: good.texts.clone(),
+                columns: good
+                    .columns
+                    .iter()
+                    .map(|section| ColumnSectionV2 {
+                        local_column: section.local_column,
+                        row_deltas: section.row_deltas.clone(),
+                        kinds: section.kinds.clone(),
+                        numbers: section.numbers.clone(),
+                        texts: section.texts.clone(),
+                        booleans: section.booleans.clone(),
+                        errors: section.errors.clone(),
+                    })
+                    .collect(),
+            };
+            corrupt(&mut dto);
+            assert!(
+                matches!(
+                    decode_chunk(key, shape, &encoded_v2(&dto)),
+                    Err(StorageError::CorruptChunk { .. })
+                ),
+                "{name} must be reported as corruption"
+            );
+        }
     }
 
     #[test]
@@ -728,7 +1120,7 @@ mod tests {
         let key = ChunkKey::new(0, 0);
         let value = || PersistedCellValueV1::Text("x".to_owned());
         let duplicate = PersistedChunkV1 {
-            schema_version: CHUNK_SCHEMA_VERSION,
+            schema_version: CHUNK_SCHEMA_V1,
             cells: vec![
                 PersistedCellV1 {
                     local_row: 1,
@@ -748,7 +1140,7 @@ mod tests {
         ));
 
         let out_of_range = PersistedChunkV1 {
-            schema_version: CHUNK_SCHEMA_VERSION,
+            schema_version: CHUNK_SCHEMA_V1,
             cells: vec![PersistedCellV1 {
                 local_row: 4096,
                 local_column: 0,
@@ -762,7 +1154,7 @@ mod tests {
 
         let shape = ChunkShape::default();
         let boundary_padding = PersistedChunkV1 {
-            schema_version: CHUNK_SCHEMA_VERSION,
+            schema_version: CHUNK_SCHEMA_V1,
             cells: vec![PersistedCellV1 {
                 local_row: shape.rows - 1,
                 local_column: shape.columns - 1,
@@ -793,7 +1185,7 @@ mod tests {
         ));
 
         let too_many = PersistedChunkV1 {
-            schema_version: CHUNK_SCHEMA_VERSION,
+            schema_version: CHUNK_SCHEMA_V1,
             cells: vec![
                 PersistedCellV1 {
                     local_row: 0,

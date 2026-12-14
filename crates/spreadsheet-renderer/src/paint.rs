@@ -364,6 +364,20 @@ fn paint_cell_text(
                     }
                 }
                 CellValue::Text(_) => {}
+                CellValue::Bool(_) | CellValue::Error(_) => {
+                    // Excel centers booleans and errors and clips them to
+                    // their own cell.
+                    let galley = painter.layout_no_wrap(
+                        cell.value.display_text(),
+                        font.clone(),
+                        CELL_TEXT_COLOR,
+                    );
+                    let x = bounds.x + (bounds.width - galley.size().x) * 0.5;
+                    if let Some(clip) = bounds.intersection(body) {
+                        let cell_painter = painter.with_clip_rect(frame.absolute(clip));
+                        paint_cell_galley(&cell_painter, frame, bounds, x, galley);
+                    }
+                }
             }
         }
     }

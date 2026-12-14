@@ -741,7 +741,7 @@ impl WorkbookSession {
         }
         match self.sheet.availability(position) {
             CellAvailability::Ready(cell) => {
-                let current = cell.map_or_else(String::new, |cell| cell.value.display_text());
+                let current = cell.map_or_else(String::new, |cell| cell.value.input_text());
                 if let Err(error) = self.sheet.pin_cell(position) {
                     self.status = format!("Cannot edit this cell: {error}");
                     return;
@@ -1231,7 +1231,7 @@ impl WorkbookSession {
     fn sync_buffer(&mut self) {
         if self.editing.is_none() {
             self.edit_buffer = match self.sheet.availability(self.selection.active()) {
-                CellAvailability::Ready(Some(cell)) => cell.value.display_text(),
+                CellAvailability::Ready(Some(cell)) => cell.value.input_text(),
                 _ => String::new(),
             };
         }
