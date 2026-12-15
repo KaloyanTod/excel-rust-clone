@@ -1,6 +1,6 @@
 # Chunked calculation design
 
-Status: approved direction (approach A). Stages 1 and 2 implemented; stage 3 next.
+Status: approved direction (approach A). Stages 1 to 3 implemented; stage 4 next.
 
 ## Intent
 
@@ -31,8 +31,8 @@ cells they read are not loaded.
 A dedicated engine thread will own the authoritative workbook: chunk cache, data bounds, row and
 column maps, formulas, dependency index and recalculation queue. The storage thread stays below it.
 The screen thread keeps a read-only copy of visible chunks, sends edits as commands, and shows typed
-values immediately. Until stage 3 moves it, the authoritative state lives in `VirtualSheet`, owned
-by the session on the screen thread; stages 1 and 2 are written so that move is mechanical.
+values immediately. Stage 3 built this: `Engine` owns the `VirtualSheet` on the engine thread
+and the session keeps a `ViewCache`.
 
 Rejected alternatives:
 
@@ -176,71 +176,131 @@ billion-row column reads the index plus at most the first and last chunk of that
 
 The session caches the selection's aggregate by selection, sheet revision and load count, pins at
 most `max_range_chunks` needed chunks, and the status bar shows `Average`, `Count` and `Sum` as
-Excel does. Until stage 3 this runs on the screen thread: a selection over many dirty chunks scans
-them there.
+Excel does. Since stage 3 this runs on the engine thread.
 
-## Stage 3 specification (next)
+## Stage 3 specification (implemented)
 
-Goal: the screen thread never runs workbook logic. An engine thread owns everything authoritative;
-the screen keeps a read-only view of what it shows.
+The screen thread runs no workbook logic. The engine thread owns everything authoritative; the
+screen keeps a read-only view of what it shows.
 
 ### Threads and crates
 
-- New crate `spreadsheet-engine`. `Engine` is a plain struct (no thread inside) that owns the
-  `VirtualSheet`, undo `History`, writeback debounce and retry backoff, the close protocol, the
-  reclaimer, pending interactions and aggregates: everything `WorkbookSession` does today except
-  selection and editing. It exposes `handle_command`, `handle_storage_event` and
-  `poll(now) -> Option<Duration>`, so tests drive it synchronously, as session tests do now.
-- `spawn_engine(storage_factory, config)` runs `Engine` on a thread. One `mpsc` channel carries
-  `EngineInput::{Command, Storage(StorageEvent)}`; the storage callback posts into it. The loop
-  waits with `recv_timeout(poll result)`. Events go back through a channel plus a wake callback
-  (the app passes `request_repaint`).
-- `WorkbookSession` becomes the screen-side client: selection, edit buffer, `ViewCache`, status
-  text, and the latest aggregate for the selection. It sends commands and applies events; it never
-  blocks on the engine.
+- `spreadsheet-engine`: `Engine` is a plain struct that owns the `VirtualSheet`, undo `History`,
+  a FIFO queue of document commands, writeback debounce and retry backoff, the close protocol, the
+  reclaimer, the screen's view and selection totals. It exposes `handle_command`,
+  `handle_storage_event`, `poll(now) -> Option<Duration>` and `take_events`.
+- `spawn_engine(config, start_storage, on_events)` runs it on a thread. One channel carries
+  screen commands and storage completions (the storage worker's callback posts through
+  `StorageEvents`). The loop handles everything queued, polls, and hands the batch of events to
+  `on_events`; the app forwards each batch to the screen and requests a repaint.
+- `WorkbookSession` is the screen's side: selection, edit buffer, `ViewCache`, status, engine
+  state and selection totals. It collects commands (`take_commands`) and applies events
+  (`apply_events`). It depends only on core.
+
+### Command queue
+
+Document commands (edit, clear, insert, delete, undo, redo) run in the order they arrive. A command
+whose chunks are not resident pins them, requests them, and holds every command behind it until
+they load. Nothing is dropped because the selection moved. A command whose chunks turn out
+unreadable is refused with a status message. Close waits for the queue to drain.
 
 ### Addressing rule
 
-Cell edits name cells by `CellId`, not visible position. The screen translates with its geometry
-snapshot when the user types, so an edit lands on the cell the user saw even if an insert or delete
-is processed first. If the ID was deleted meanwhile, the engine rejects the edit and says so.
-Structural commands and range commands (clear, aggregate) carry the `geometry_version` they were
-issued against; the engine refuses a stale one with "the sheet changed; nothing was done". The
-engine sends new geometry right after each structural change, so only input sent before it arrives
-can be stale, and a refused command changes nothing.
+Cell edits name cells by `CellId`. The screen translates with its geometry snapshot when the user
+types, so an edit lands on the cell the user saw even if an insert or delete is processed first; if
+the ID was deleted meanwhile, the engine refuses the edit. Clear, insert and delete carry the
+`geometry` version they were issued against; the engine refuses a stale one ("The rows or columns
+changed before this command arrived; nothing was done"). The engine sends new geometry right after
+each map change, so only input sent before it arrives can be stale. Resizes name the row or column
+by ID and need no version.
 
 ### View protocol
 
-- `SetViewport { region, epoch }`: the engine plans loads exactly as `plan_visible_region` does now
-  and answers with `ViewChunks { epoch, chunks: Vec<(ChunkKey, Arc<DecodedChunk>)>, dropped }` as
-  they become resident. Sharing the `Arc` costs one copy on the engine side at the next edit of that
-  chunk; after that the screen's copy is the only one and deltas update it in place.
-- `CellsChanged { changes: Vec<(CellId, Option<Cell>)>, acked: Option<Seq> }` after every change,
-  including undo, redo and reclaim.
-- `Geometry { version, rows: AxisMap, columns: AxisMap, sizes }` after any structural or size change
-  (an `AxisMap` is small: `O(runs)`).
-- `ViewCache` (in core) implements `SheetView` from those chunks, the geometry snapshot, and an
-  optimistic overlay: a typed value shows at once and stays in the overlay until the engine
-  acknowledges its sequence number (or rejects it, which restores the engine's value).
+- `View { region, selection }` is sent when either changes (`region` is `None` before the first
+  layout). The engine plans loads for the region and pins, saves the active cell as the restore
+  point, records the selection with undo steps, and keeps selection totals current.
+- `View { chunks, dropped }` events: the visible region widened by one chunk, plus the active
+  cell's chunk, as each becomes known (resident, empty or unreadable). Chunks are shared by `Arc`;
+  the first edit after sharing copies the chunk on the engine side.
+- `Cells` after every change inside a chunk the screen holds, then `Done(seq)`, which clears the
+  overlay for every command up to `seq`.
+- `Geometry` on open and after every map change; `Resized` after a resize.
+- `Select` after undo or redo; `Status`, `State` (undo, close, cache, unsaved) and
+  `SelectionStats` when they change.
 
-### Other commands
+### Differences from the plan
 
-`Edit`, `ClearRegion`, `Insert`, `Delete`, `SetSize`, `Undo`, `Redo` (the engine returns the region
-to select), `Aggregate { request_id, region, geometry_version }` (answered with partial results
-while loading, then complete), `Save`, `Close` (answered with `Closed` once durable). Status
-messages travel as events; the session tests' wording carries over.
+- There is no `Aggregate` request: the engine keeps totals current for the selection sent with
+  `View` and sends them when they change.
+- `Close` carries no sequence number; the screen treats the close as received once a `State` event
+  reports it.
+- The session tests were not rewritten against `Engine`: a test harness runs the session and the
+  engine in lockstep and checks after every step that the screen shows what the engine holds. The
+  existing tests kept their wording, and planting a bug that stops cell updates fails them.
 
-### Migration order
+### Measured
 
-1. Move the storage protocol, history, reclaimer and aggregates from `WorkbookSession` into
-   `Engine`; port the existing session tests to drive `Engine` directly.
-2. Add `ViewCache` with its overlay, with a randomized test against a model (optimistic edits,
-   acknowledgements, rejections and geometry changes in random order).
-3. Rewrite `WorkbookSession` as the client and the app wiring (storage thread, engine thread,
-   screen).
-4. Thread-level test with redb: type, see it at once, see it acknowledged, close, reopen.
-5. Run the app under Xvfb; scroll a large seeded workbook and check that frame times stay flat
-   while the engine loads chunks.
+A release build reading a 2.1-million-cell workbook (64 chunks of 4096 × 8 numbers) through the
+engine thread: the first cell is shown 22 ms after the engine starts; scrolling 1,300 rows per
+16 ms frame through all 64 chunks shows no loading cell in any frame; selecting every cell gives
+exact totals after 1.1 ms; applying a batch of events costs the screen thread 7 µs at the median
+and 20 µs at most.
+
+## Stage 4 specification (next)
+
+Goal: formulas, as in Excel, that stay correct when the cells they read are not loaded.
+
+### Cells and formulas
+
+- `Cell` gains `formula: Option<Arc<Formula>>`; `value` holds the last result. Committing text that
+  starts with `=` parses it; as in Excel, a formula that does not parse is refused with a message
+  and the editor stays open.
+- First language subset: numbers, strings, booleans, error literals; references (`A1`, `$A$1`),
+  ranges (`A1:B9`, `A:A`, `1:1`); operators `+ - * / ^ & = <> < > <= >=`, unary minus and `%`;
+  functions `SUM AVERAGE COUNT COUNTA MIN MAX IF IFERROR AND OR NOT ROUND ABS LEN CONCAT`. Errors
+  propagate as in Excel.
+- References are stored by ID: a cell reference is a `CellId` with `$` flags, a range is its two
+  corner IDs. Formula text is regenerated from the current maps, so inserting rows above a
+  reference rewrites it the way Excel does. A deleted single reference becomes `#REF!`; a range
+  whose corner rows were deleted shrinks to the rows that remain, and becomes `#REF!` when none
+  remain.
+
+### Order labels
+
+`AxisMap` gains an order label per ID: a `u128` that sorts IDs by visible position and never
+changes when rows or columns are inserted or deleted (original IDs get `id << 64`; an inserted run
+takes labels between its neighbours; a local relabel runs when a gap is used up). "Is this cell
+inside that range" becomes two label comparisons, and the dependency index never shifts.
+
+### Dependency index
+
+- On disk, table `dependents`: precedent ranges in label space, keyed by the label block of the
+  range's first row and column, each with its dependent formula cell or formula run. Loaded per
+  block, never whole.
+- Ranges spanning more than 64 chunks go to table `wide_ranges`, loaded at open. Each entry is one
+  formula, so `SUM(A:A)` is one entry however long the column is.
+- A filled-down formula is one run: a column ID, a row label range, and one template.
+
+### Recalculation
+
+- An edit finds dependents by label lookup and marks them out of date without loading them. Out of
+  date marks are stored per chunk in the chunk index, so a reopened workbook finishes the work.
+- A scheduler on the engine thread recalculates in dependency order, cells on screen first, in
+  slices so commands are never held for long. Ranges use chunk totals for clean chunks they cover
+  fully (the stage 2 API) and load only the edge chunks.
+- A cycle evaluates to `#CYCLE!`.
+
+### Storage
+
+Chunk schema 3 adds a formula section per column: a palette of templates in R1C1-relative form,
+then per formula cell its template index and the ID deltas of its references. Runs of identical
+entries are run-length encoded, so a filled-down column of formulas costs a few bytes per cell.
+Results stay in the value sections; schemas 1 and 2 still decode.
+
+### Screen
+
+The formula bar edits the formula; the grid shows the result. Out-of-date results stay visible with
+a small marker until recalculated.
 
 ## Left to later stages
 

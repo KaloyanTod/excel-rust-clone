@@ -6,31 +6,52 @@ application.
 
 ## Architecture
 
+Three threads share the work:
+
+- the **screen thread** (eframe) handles input and paints;
+- the **engine thread** owns the workbook and runs all workbook logic;
+- the **storage thread** reads and writes the redb file.
+
+The screen never waits for the other two. It sends commands to the engine and paints from its own
+copy of what is visible; the engine answers with events and wakes the screen.
+
 - `spreadsheet-core` owns cells, sparse dimensions, chunk addressing, cache policy, streaming
-  plans, dirty state, stale-completion rules, selection, atomic multi-cell change batches, the
-  row and column maps (visible index ↔ permanent ID), and the data bounds index. It has no UI or
-  graphics dependencies.
+  plans, dirty state, selection, atomic multi-cell change batches, the row and column maps
+  (visible index ↔ permanent ID), the data bounds index, chunk totals, the messages between screen
+  and engine (`EngineCommand`, `EngineEvent`) and `ViewCache`, the screen's copy of what it shows.
+  It has no UI or graphics dependencies.
 - `spreadsheet-storage` owns codecs and the worker-thread redb backend.
-- `spreadsheet-session` owns the workbook behavior that does not depend on a GUI toolkit:
-  selection, editing and deferred interactions, undo/redo, debounced writeback, retry backoff,
-  load-failure quarantine, and the close protocol. It is tested without a window.
+- `spreadsheet-engine` owns the open workbook: the paged sheet, a queue of document commands, undo
+  history, debounced writeback with retry backoff, load-failure quarantine, the reclaimer, the
+  close protocol and selection totals. `Engine` is a plain state machine that tests drive directly;
+  `spawn_engine` runs it on its own thread.
+- `spreadsheet-session` is the screen's side: selection, the editor, and the `ViewCache`. It
+  depends on neither storage nor the engine.
 - `spreadsheet-renderer` owns the logical viewport, zoom, hit testing, and painting the visible
   grid with egui shapes.
-- `desktop-app` is a thin eframe shell: it maps input to session commands, drains storage events,
-  and paints through the renderer.
+- `desktop-app` is a thin eframe shell: it maps input to session calls, forwards the session's
+  commands to the engine thread, applies the engine's events, and paints through the renderer.
 
 ```text
-spreadsheet-core <- spreadsheet-storage <- spreadsheet-session <- desktop-app
-       ^                                                             |
-       +------------------ spreadsheet-renderer <--------------------+
+spreadsheet-storage   -> spreadsheet-core
+spreadsheet-engine    -> spreadsheet-storage, spreadsheet-core
+spreadsheet-session   -> spreadsheet-core
+spreadsheet-renderer  -> spreadsheet-core
+desktop-app           -> all of the above
 ```
+
+Edits name cells by permanent ID, so a typed value lands on the cell the user saw even if a row was
+inserted before the engine received it. The value shows at once and stays shown until the engine
+has applied or refused it. Commands that name visible positions (clear, insert, delete) carry the
+version of the row and column maps they were issued against, and the engine refuses them when the
+maps have changed since.
 
 The grid is drawn with egui's painter: backgrounds, grid lines, and header borders form one
 pixel-snapped mesh, the selection border a second one, and text uses egui's fonts and galley cache.
 The in-cell editor and the grid therefore share one font and one set of metrics, and the painter can
 measure text before placing it, which the overflow and `###` rules depend on. Painting reads only
-resident cells through `SheetView` and never touches storage. Storage completions post to a standard
-channel and call `egui::Context::request_repaint`.
+the view cache through `SheetView`. Engine events post to a standard channel and call
+`egui::Context::request_repaint`.
 
 ## Build and run
 
@@ -148,7 +169,7 @@ chunks one at a time and clears those cells.
 2. Eframe exclusively owns the window, surface, and presentation lifecycle.
 3. Layout always matches the current logical rectangle, spreadsheet zoom, and model geometry.
 4. Painting covers visible cells plus bounded overscan, not the workbook.
-5. Storage and codecs never run while painting.
+5. Storage, codecs and workbook logic never run on the screen thread.
 6. View epochs identify obsolete viewport requests; stale clean data may populate the bounded cache
    but never replaces newer dirty data.
 7. Unknown (allocated but unloaded or unreadable) data is never interpreted as empty.
