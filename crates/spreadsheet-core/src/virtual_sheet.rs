@@ -3026,7 +3026,11 @@ mod tests {
         sheet.commit_input(at(5, 1), "x").expect("edit");
         let id = sheet.cell_id(at(5, 1)).expect("mapped");
         let row_id = id.row;
-        assert!(sheet.set_size(DimensionAxis::Row, row_id, 40.0).expect("valid"));
+        assert!(
+            sheet
+                .set_size(DimensionAxis::Row, row_id, 40.0)
+                .expect("valid")
+        );
         let _ = sheet
             .insert(DimensionAxis::Row, 0, 2)
             .expect("insert")
@@ -3036,7 +3040,9 @@ mod tests {
         let _ = sheet.delete(DimensionAxis::Row, 7, 1).expect("delete");
         assert_eq!(sheet.position_of(id), None, "deleted");
         assert!(
-            !sheet.set_size(DimensionAxis::Row, row_id, 50.0).expect("valid"),
+            !sheet
+                .set_size(DimensionAxis::Row, row_id, 50.0)
+                .expect("valid"),
             "deleted rows keep their size"
         );
 

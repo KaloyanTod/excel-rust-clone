@@ -9,6 +9,7 @@ rust-version = "1.97"
 eframe.workspace = true
 egui.workspace = true
 spreadsheet-core = { path = "../spreadsheet-core" }
+spreadsheet-engine = { path = "../spreadsheet-engine" }
 spreadsheet-renderer = { path = "../spreadsheet-renderer" }
 spreadsheet-session = { path = "../spreadsheet-session" }
 spreadsheet-storage = { path = "../spreadsheet-storage" }

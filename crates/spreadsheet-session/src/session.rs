@@ -1,72 +1,10 @@
-//! [`WorkbookSession`] and its configuration: workbook behavior that does not
-//! depend on a GUI toolkit.
-
-use std::time::{Duration, Instant};
+//! [`WorkbookSession`]: the screen's side of the workbook.
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellAvailability, CellChange, CellPosition, CellRegion, CellValue, ChunkKey,
-    Coverage, DimensionAxis, FlushId, ReclaimStep, RequestId, Selection, SelectionStats,
-    SheetError, StructureEdit, VirtualSheet,
+    Cell, CellPosition, CellRegion, CellValue, CloseState, CommandSeq, DimensionAxis,
+    EngineCommand, EngineEvent, EngineState, Selection, SelectionStats, ViewAvailability,
+    ViewCache,
 };
-use spreadsheet_storage::{
-    LoadedBatch, OpenedWorkbook, StorageCommand, StorageError, StorageEvent, StoragePort,
-};
-
-use crate::{
-    backoff::Backoff,
-    history::{Change, Direction, History, Transaction},
-};
-
-/// Chunks the reclaimer may clean per [`WorkbookSession::poll`].
-const RECLAIM_STEPS_PER_POLL: usize = 8;
-
-/// Delay between reclaimer batches while work remains.
-const RECLAIM_INTERVAL: Duration = Duration::from_millis(16);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Restructure {
-    Insert,
-    Delete,
-}
-
-/// Timing, history, and safety limits for a session.
-#[derive(Debug, Clone)]
-pub struct SessionConfig {
-    /// Decoded chunk cache policy.
-    pub cache: CacheConfig,
-    /// Quiet time after the last document change before writing.
-    pub write_debounce: Duration,
-    /// Longest time a change may wait while edits keep arriving.
-    pub write_max_delay: Duration,
-    /// First retry delay after a storage failure; doubles per failure.
-    pub retry_initial: Duration,
-    /// Largest retry delay.
-    pub retry_max: Duration,
-    /// Number of undoable operations kept.
-    pub undo_depth: usize,
-    /// Operations touching more cells than this are applied without undo.
-    pub max_undo_cells: usize,
-    /// Range operations touching more allocated chunks than this are refused.
-    pub max_range_chunks: usize,
-    /// Inputs written into a newly created workbook (not undoable).
-    pub seed_new_workbook: Vec<(CellPosition, String)>,
-}
-
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            cache: CacheConfig::default(),
-            write_debounce: Duration::from_millis(400),
-            write_max_delay: Duration::from_secs(2),
-            retry_initial: Duration::from_millis(250),
-            retry_max: Duration::from_secs(10),
-            undo_depth: 100,
-            max_undo_cells: 100_000,
-            max_range_chunks: 64,
-            seed_new_workbook: Vec::new(),
-        }
-    }
-}
 
 /// Which widget owns an in-progress edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,151 +22,83 @@ pub struct EditSession {
     pub target: EditTarget,
 }
 
-/// Observable progress of the close protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseState {
-    /// Normal operation (a requested close may be waiting for a pending edit).
-    Open,
-    /// Edits are frozen and every dirty generation is being written.
-    Saving,
-    /// All writes are acknowledged; waiting for the durability barrier.
-    Flushing,
-    /// The storage worker was asked to stop.
-    Stopping,
-    /// The storage worker is gone; nothing more can be saved.
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloseStage {
-    Open,
-    Saving(FlushId),
-    Flushing(FlushId),
-    Stopping,
-    Stopped,
-}
-
-/// An interaction waiting for chunks to load. Its chunks stay pinned.
+/// An edit that starts once the active cell's value arrives.
 #[derive(Debug, Clone)]
-enum Pending {
-    BeginEdit {
-        position: CellPosition,
-        target: EditTarget,
-        replacement: Option<String>,
-    },
-    Commit {
-        position: CellPosition,
-        text: String,
-        move_down: bool,
-    },
-    ClearRange {
-        region: CellRegion,
-        keys: Vec<ChunkKey>,
-    },
-    History {
-        direction: Direction,
-        keys: Vec<ChunkKey>,
-    },
+struct PendingEdit {
+    position: CellPosition,
+    target: EditTarget,
+    replacement: Option<String>,
 }
 
-enum Readiness {
-    Ready,
-    Waiting,
-    Unreadable,
-}
+const UNREADABLE: &str =
+    "These cells could not be read from disk and are read-only until the workbook is reopened";
 
-/// UI-agnostic workbook controller.
+/// The screen's side of an open workbook.
 ///
-/// It owns the paged [`VirtualSheet`], selection, editing state, undo history
-/// and the storage protocol (debounced writeback, retry backoff, close). A
-/// GUI calls its methods in response to input, drains storage events into
-/// [`Self::handle_storage_event`], and calls [`Self::poll`] every frame.
+/// It owns the selection, the editor, and a [`ViewCache`] of what is shown,
+/// and it never touches storage or the authoritative sheet. User actions
+/// become [`EngineCommand`]s collected with [`Self::take_commands`]; the
+/// engine's answers come back through [`Self::apply_events`]. A typed value
+/// shows at once and stays shown until the engine has applied or refused it.
 pub struct WorkbookSession {
-    sheet: VirtualSheet,
-    storage: Box<dyn StoragePort>,
-    config: SessionConfig,
+    view: ViewCache,
     selection: Selection,
     editing: Option<EditSession>,
     edit_buffer: String,
-    pending: Option<Pending>,
-    history: History,
-    view_epoch: u64,
-    planned_region: Option<CellRegion>,
-    seen_revision: u64,
-    last_change: Option<Instant>,
-    dirty_since: Option<Instant>,
-    urgent_since: Option<Instant>,
-    save_requested: bool,
-    write_backoff: Backoff,
-    load_backoff: Backoff,
-    close: CloseStage,
-    close_requested: bool,
-    storage_disconnected: bool,
+    pending_edit: Option<PendingEdit>,
+    commands: Vec<EngineCommand>,
+    next_seq: CommandSeq,
+    visible: Option<CellRegion>,
+    sent_view: Option<(Option<CellRegion>, Selection)>,
+    state: EngineState,
+    status: String,
+    stats: Option<SelectionStats>,
     reveal: Option<CellPosition>,
     geometry_changed: bool,
-    reclaim_busy: bool,
-    status: String,
-    selection_stats: Option<SelectionStats>,
-    stats_key: Option<StatsKey>,
-    /// Chunks pinned so loading selection totals can finish.
-    stats_pins: Vec<ChunkKey>,
-    loads_completed: u64,
+    close_requested: bool,
+    /// A close was sent and the engine has not reported it yet.
+    close_pending: bool,
 }
 
-/// The selection, sheet revision and load count cached selection totals
-/// were computed for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StatsKey {
-    region: CellRegion,
-    revision: u64,
-    loads: u64,
+impl Default for WorkbookSession {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WorkbookSession {
-    /// Creates a session whose workbook is opening. The caller has already
-    /// asked `storage` to open the workbook.
+    /// A session for a workbook the engine is opening.
     #[must_use]
-    pub fn new(storage: Box<dyn StoragePort>, config: SessionConfig) -> Self {
-        let sheet = VirtualSheet::opening(config.cache);
-        let seen_revision = sheet.revision();
+    pub fn new() -> Self {
         Self {
-            sheet,
-            storage,
+            view: ViewCache::new(),
             selection: Selection::default(),
             editing: None,
             edit_buffer: String::new(),
-            pending: None,
-            history: History::new(config.undo_depth),
-            view_epoch: 0,
-            planned_region: None,
-            seen_revision,
-            last_change: None,
-            dirty_since: None,
-            urgent_since: None,
-            save_requested: false,
-            write_backoff: Backoff::new(config.retry_initial, config.retry_max),
-            load_backoff: Backoff::new(config.retry_initial, config.retry_max),
-            close: CloseStage::Open,
-            close_requested: false,
-            storage_disconnected: false,
+            pending_edit: None,
+            commands: Vec::new(),
+            next_seq: 0,
+            visible: None,
+            sent_view: None,
+            state: EngineState {
+                accepts_edits: true,
+                ..EngineState::default()
+            },
+            status: "Opening workbook...".to_owned(),
+            stats: None,
             reveal: None,
             geometry_changed: false,
-            reclaim_busy: false,
-            status: "Opening workbook...".to_owned(),
-            selection_stats: None,
-            stats_key: None,
-            stats_pins: Vec::new(),
-            loads_completed: 0,
-            config,
+            close_requested: false,
+            close_pending: false,
         }
     }
 
     // ----- Read access -------------------------------------------------
 
-    /// The cache-only sheet, for rendering through `SheetView`.
+    /// What the grid paints from.
     #[must_use]
-    pub const fn sheet(&self) -> &VirtualSheet {
-        &self.sheet
+    pub const fn sheet(&self) -> &ViewCache {
+        &self.view
     }
 
     #[must_use]
@@ -262,121 +132,49 @@ impl WorkbookSession {
         &self.status
     }
 
-    /// Returns whether an interaction is waiting for chunks to load.
+    /// The engine's last reported state (undo, close, cache, unsaved work).
+    #[must_use]
+    pub const fn engine_state(&self) -> EngineState {
+        self.state
+    }
+
+    /// Totals of the selection for the status bar; `None` for one cell.
+    #[must_use]
+    pub const fn selection_stats(&self) -> Option<SelectionStats> {
+        self.stats
+    }
+
+    /// Returns whether an edit or a command is waiting for cells to load.
     #[must_use]
     pub const fn is_waiting_for_data(&self) -> bool {
-        self.pending.is_some()
+        self.pending_edit.is_some() || self.state.waiting
     }
 
     #[must_use]
-    pub fn can_undo(&self) -> bool {
-        self.history.can(Direction::Undo)
+    pub const fn can_undo(&self) -> bool {
+        self.state.can_undo
     }
 
     #[must_use]
-    pub fn can_redo(&self) -> bool {
-        self.history.can(Direction::Redo)
+    pub const fn can_redo(&self) -> bool {
+        self.state.can_redo
     }
 
     /// Returns whether new edits are accepted.
     #[must_use]
     pub const fn accepts_edits(&self) -> bool {
-        matches!(self.close, CloseStage::Open)
-            && !self.close_requested
-            && !self.storage_disconnected
+        self.state.accepts_edits && !self.close_pending
     }
 
     #[must_use]
     pub const fn close_state(&self) -> CloseState {
-        match self.close {
-            CloseStage::Open => CloseState::Open,
-            CloseStage::Saving(_) => CloseState::Saving,
-            CloseStage::Flushing(_) => CloseState::Flushing,
-            CloseStage::Stopping => CloseState::Stopping,
-            CloseStage::Stopped => CloseState::Stopped,
-        }
+        self.state.close
     }
 
     /// Returns whether the user asked to close and nothing remains to save.
     #[must_use]
     pub const fn ready_to_exit(&self) -> bool {
-        self.close_requested && matches!(self.close, CloseStage::Stopped)
-    }
-
-    /// Count, sum and average of the selection, for the status bar; `None`
-    /// for a single cell.
-    ///
-    /// The result is cached until the selection, the data or the set of
-    /// loaded chunks changes. Clean chunks the selection covers fully count
-    /// from their stored totals; the chunks it still needs are pinned and
-    /// requested, and the result reports [`Coverage::Loading`] until they
-    /// arrive.
-    pub fn selection_stats(&mut self) -> Option<SelectionStats> {
-        if !self.sheet.is_open() || self.selection.is_single() {
-            self.set_stats_pins(Vec::new());
-            self.stats_key = None;
-            self.selection_stats = None;
-            return None;
-        }
-        let key = StatsKey {
-            region: self.selection.range(),
-            revision: self.sheet.revision(),
-            loads: self.loads_completed,
-        };
-        let fresh = self.stats_key.is_some_and(|cached| {
-            cached.region == key.region
-                && cached.revision == key.revision
-                // Loads do not change complete totals.
-                && (cached.loads == key.loads
-                    || self
-                        .selection_stats
-                        .is_some_and(|stats| stats.coverage == Coverage::Complete))
-        });
-        if fresh {
-            return self.selection_stats;
-        }
-        let aggregate = self.sheet.aggregate(key.region);
-        let coverage = if aggregate.is_complete() {
-            Coverage::Complete
-        } else if self
-            .sheet
-            .first_unreadable(aggregate.missing.iter().copied())
-            .is_some()
-        {
-            Coverage::Partial
-        } else {
-            Coverage::Loading
-        };
-        let pins = if coverage == Coverage::Loading {
-            aggregate
-                .needed()
-                .take(self.config.max_range_chunks)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let request = !pins.is_empty();
-        self.set_stats_pins(pins);
-        if request && let Some(visible) = self.planned_region {
-            self.plan_visible_region(visible);
-        }
-        self.stats_key = Some(key);
-        self.selection_stats = Some(SelectionStats {
-            totals: aggregate.totals,
-            coverage,
-        });
-        self.selection_stats
-    }
-
-    /// Pins `pins` before releasing the previous pins, so a chunk in both
-    /// sets is never evictable in between.
-    fn set_stats_pins(&mut self, pins: Vec<ChunkKey>) {
-        for key in &pins {
-            self.sheet.pin_chunk(*key);
-        }
-        for key in std::mem::replace(&mut self.stats_pins, pins) {
-            self.sheet.unpin_chunk(key);
-        }
+        self.close_requested && matches!(self.state.close, CloseState::Stopped)
     }
 
     /// Takes the cell the view should scroll to, if one was requested.
@@ -389,391 +187,96 @@ impl WorkbookSession {
         std::mem::take(&mut self.geometry_changed)
     }
 
-    // ----- Storage protocol --------------------------------------------
+    // ----- Talking to the engine ---------------------------------------
 
-    /// Applies one storage completion.
-    pub fn handle_storage_event(&mut self, event: StorageEvent, now: Instant) {
-        if matches!(self.close, CloseStage::Stopping | CloseStage::Stopped)
-            && !matches!(event, StorageEvent::WorkerStopped)
-        {
-            return;
+    /// Takes the commands produced since the last call, in order.
+    pub fn take_commands(&mut self) -> Vec<EngineCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    /// Applies the engine's events in order.
+    pub fn apply_events(&mut self, events: impl IntoIterator<Item = EngineEvent>) {
+        for event in events {
+            self.apply_event(event);
         }
+        self.resume_pending_edit();
+        self.sync_buffer();
+    }
+
+    fn apply_event(&mut self, event: EngineEvent) {
         match event {
-            StorageEvent::Opened(opened) => self.workbook_opened(opened.result),
-            StorageEvent::ChunksLoaded(loaded) => {
-                self.chunks_loaded(loaded.request_id, loaded.view_epoch, loaded.result, now);
+            EngineEvent::Opened { active } => {
+                self.view.mark_open();
+                self.selection = Selection::single(active);
+                self.reveal = Some(active);
+                self.geometry_changed = true;
+                self.send_view();
             }
-            StorageEvent::ChunksWritten(written) => {
-                self.chunks_written(written.request_id, written.result, now);
+            EngineEvent::Geometry(geometry) => {
+                self.view.set_geometry(*geometry);
+                self.geometry_changed = true;
             }
-            StorageEvent::Flushed { flush_id, result } => self.flushed(flush_id, result),
-            StorageEvent::WorkerStopped => self.close = CloseStage::Stopped,
+            EngineEvent::Resized { axis, id, size } => {
+                if self.view.resize(axis, id, size) {
+                    self.geometry_changed = true;
+                }
+            }
+            EngineEvent::View { chunks, dropped } => self.view.update_chunks(chunks, &dropped),
+            EngineEvent::Cells(changes) => self.view.apply_cells(&changes),
+            EngineEvent::Done(seq) => self.view.done(seq),
+            EngineEvent::Select(selection) => {
+                self.selection = selection;
+                self.reveal = Some(selection.active());
+                // The engine already holds this selection.
+                self.sent_view = Some((self.visible, selection));
+            }
+            EngineEvent::Status(status) => self.status = status,
+            EngineEvent::State(state) => {
+                if state.close_requested || state.close != CloseState::Open {
+                    self.close_pending = false;
+                }
+                self.state = state;
+            }
+            EngineEvent::SelectionStats(stats) => self.stats = stats,
         }
     }
 
-    /// Requests chunks for the visible region (plus interaction pins).
+    fn next_seq(&mut self) -> CommandSeq {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Tells the engine what is shown, when that changed.
+    fn send_view(&mut self) {
+        let view = (self.visible, self.selection);
+        if self.sent_view != Some(view) {
+            self.sent_view = Some(view);
+            self.commands.push(EngineCommand::View {
+                region: self.visible,
+                selection: self.selection,
+            });
+        }
+    }
+
+    /// Records the region the grid shows; the engine streams its chunks.
     pub fn plan_visible_region(&mut self, region: CellRegion) {
-        if self.storage_disconnected || !matches!(self.close, CloseStage::Open) {
-            return;
-        }
-        if self.planned_region != Some(region) {
-            self.view_epoch = self.view_epoch.saturating_add(1);
-            self.planned_region = Some(region);
-        }
-        let (stats, plan) = self.sheet.plan_region(region, self.view_epoch);
-        tracing::trace!(
-            view_epoch = self.view_epoch,
-            ?region,
-            required_chunks = stats.required_chunks,
-            resident_chunks = stats.resident_chunks,
-            requested_chunks = stats.requested_chunks,
-            "planned visible streaming region"
-        );
-        if let Some(plan) = plan {
-            let request_id = plan.request_id;
-            if self
-                .storage
-                .submit(StorageCommand::LoadChunks {
-                    request_id,
-                    view_epoch: plan.view_epoch,
-                    keys: plan.keys,
-                })
-                .is_err()
-            {
-                self.sheet.fail_load(request_id);
-                self.disconnected();
-            }
-        }
-    }
-
-    /// Advances timers: debounced writeback, retries, and the close
-    /// protocol. Returns how long until the next call is needed, if any.
-    pub fn poll(&mut self, now: Instant) -> Option<Duration> {
-        self.observe_changes(now);
-        self.advance_close(now);
-        if self.sheet.has_deferred_loads() && !self.load_backoff.is_waiting(now) {
-            self.sheet.retry_deferred_loads();
-        }
-        if self.sheet.is_over_budget() && self.sheet.has_submittable_writeback() {
-            let _ = self.urgent_since.get_or_insert(now);
-        }
-        if self.save_requested && self.sheet.has_submittable_writeback() {
-            let _ = self.urgent_since.get_or_insert(now);
-        }
-        self.reclaim();
-        if self.write_due_at().is_some_and(|due| due <= now) {
-            self.submit_writeback();
-        }
-        self.submit_close_flush_if_ready();
-        if self.save_requested && !self.sheet.has_pending_writeback() {
-            self.save_requested = false;
-            self.status = "All changes saved".to_owned();
-        }
-        self.next_wakeup(now)
+        self.visible = Some(region);
+        self.send_view();
     }
 
     /// Writes all pending changes without waiting for the debounce.
     pub fn save(&mut self) {
-        if self.sheet.has_pending_writeback() {
-            self.save_requested = true;
-            self.status = "Saving...".to_owned();
-        } else {
-            self.status = "All changes saved".to_owned();
-        }
+        self.commands.push(EngineCommand::Save);
     }
 
-    /// Starts the close protocol; [`Self::ready_to_exit`] reports completion.
+    /// Commits any edit and asks the engine to save and stop;
+    /// [`Self::ready_to_exit`] reports completion.
     pub fn request_close(&mut self) {
-        self.close_requested = true;
-        if let Some(Pending::BeginEdit { .. }) = &self.pending {
-            self.cancel_pending();
-        }
-    }
-
-    fn workbook_opened(&mut self, result: Result<OpenedWorkbook, StorageError>) {
-        let opened = match result {
-            Ok(opened) => opened,
-            Err(error) => {
-                tracing::error!(%error, "failed to open workbook");
-                self.status = format!("Workbook open failed: {error}");
-                self.stop_worker();
-                return;
-            }
-        };
-        let is_new = opened.metadata.is_none();
-        if let Err(error) = self
-            .sheet
-            .install_opened(opened.metadata, opened.allocated_chunks)
-        {
-            tracing::error!(%error, "rejected invalid workbook metadata");
-            self.status = format!("Workbook open failed: {error}");
-            self.stop_worker();
-            return;
-        }
-        self.sheet.install_chunk_summaries(opened.chunk_summaries);
-        self.sheet.install_chunk_totals(opened.chunk_totals);
-        self.seen_revision = self.sheet.revision();
-        if is_new && !self.config.seed_new_workbook.is_empty() {
-            let seed = self
-                .config
-                .seed_new_workbook
-                .iter()
-                .map(|(position, input)| input_change(*position, input))
-                .collect::<Vec<_>>();
-            if let Err(error) = self.sheet.apply_changes(&seed) {
-                tracing::warn!(%error, "could not seed the new workbook");
-            }
-        }
-        self.selection = Selection::single(self.sheet.restore_point());
-        self.reveal = Some(self.selection.active());
-        self.geometry_changed = true;
-        self.status = "Ready".to_owned();
-        if let Some(pending) = self.pending.clone() {
-            // Opening replaced the pin table; pin the waiting interaction again.
-            self.pin(&pending);
-        }
-        self.resume_pending();
-        self.sync_buffer();
-    }
-
-    fn chunks_loaded(
-        &mut self,
-        request_id: RequestId,
-        view_epoch: u64,
-        result: Result<LoadedBatch, StorageError>,
-        now: Instant,
-    ) {
-        match result {
-            Ok(batch) => {
-                if let Some(first) = batch.unreadable.first() {
-                    tracing::error!(
-                        error = %first.error,
-                        unreadable = batch.unreadable.len(),
-                        "quarantined unreadable chunks"
-                    );
-                    self.status = format!(
-                        "Some cells could not be read and are read-only: {}",
-                        first.error
-                    );
-                    self.sheet
-                        .mark_unreadable(batch.unreadable.iter().map(|chunk| chunk.key));
-                }
-                self.sheet
-                    .complete_load(request_id, view_epoch, batch.chunks);
-                self.loads_completed = self.loads_completed.wrapping_add(1);
-                self.load_backoff.reset();
-                self.resume_pending();
-                self.sync_buffer();
-            }
-            Err(error) => {
-                self.sheet.fail_load(request_id);
-                let delay = self.load_backoff.fail(now);
-                tracing::error!(%error, request_id, "chunk load failed");
-                self.status = format!(
-                    "Could not read workbook data ({error}); retrying in {:.1}s",
-                    delay.as_secs_f32()
-                );
-            }
-        }
-    }
-
-    fn chunks_written(
-        &mut self,
-        request_id: RequestId,
-        result: Result<(), StorageError>,
-        now: Instant,
-    ) {
-        match result {
-            Ok(()) => {
-                self.sheet.acknowledge_write(request_id);
-                self.write_backoff.reset();
-            }
-            Err(error) => {
-                self.sheet.fail_write(request_id);
-                let delay = self.write_backoff.fail(now);
-                self.urgent_since = Some(now);
-                tracing::error!(%error, request_id, "chunk writeback failed");
-                if matches!(self.close, CloseStage::Saving(_) | CloseStage::Flushing(_)) {
-                    self.sheet.cancel_closing();
-                    self.close = CloseStage::Open;
-                    self.close_requested = false;
-                    self.status = format!(
-                        "Close canceled: could not save ({error}); retrying in {:.1}s",
-                        delay.as_secs_f32()
-                    );
-                } else {
-                    self.status = format!(
-                        "Could not save ({error}); retrying in {:.1}s",
-                        delay.as_secs_f32()
-                    );
-                }
-            }
-        }
-    }
-
-    fn flushed(&mut self, flush_id: FlushId, result: Result<(), StorageError>) {
-        if self.close != CloseStage::Flushing(flush_id) {
-            return;
-        }
-        match result {
-            Ok(()) => {
-                self.sheet.finish_closing();
-                self.stop_worker();
-            }
-            Err(error) => {
-                tracing::error!(%error, "workbook flush failed");
-                self.sheet.restore_after_flush_failure();
-                self.close = CloseStage::Open;
-                self.close_requested = false;
-                self.status = format!("Close canceled: {error}");
-            }
-        }
-    }
-
-    fn observe_changes(&mut self, now: Instant) {
-        let revision = self.sheet.revision();
-        if revision != self.seen_revision {
-            self.seen_revision = revision;
-            self.last_change = Some(now);
-            let _ = self.dirty_since.get_or_insert(now);
-        }
-    }
-
-    fn advance_close(&mut self, now: Instant) {
-        if !self.close_requested || self.close != CloseStage::Open {
-            return;
-        }
-        if self.storage_disconnected {
-            self.close = CloseStage::Stopped;
-            return;
-        }
         let _ = self.commit_edit(false);
-        if self.pending.is_some() {
-            self.status = "Waiting for cells to load before closing...".to_owned();
-            return;
-        }
-        let flush_id = match self.sheet.request_flush() {
-            Ok(id) => id,
-            Err(SheetError::WorkbookNotOpen) => {
-                self.stop_worker();
-                return;
-            }
-            Err(error) => {
-                tracing::error!(%error, "could not start closing");
-                self.close_requested = false;
-                self.status = format!("Could not close: {error}");
-                return;
-            }
-        };
-        if let Err(error) = self.sheet.begin_closing() {
-            tracing::error!(%error, "could not enter closing state");
-            self.close_requested = false;
-            self.status = format!("Could not close: {error}");
-            return;
-        }
-        self.close = CloseStage::Saving(flush_id);
-        self.urgent_since = Some(now);
-        self.status = "Saving workbook before close...".to_owned();
-    }
-
-    fn write_due_at(&self) -> Option<Instant> {
-        if self.storage_disconnected || !self.sheet.has_submittable_writeback() {
-            return None;
-        }
-        let debounced = match (self.last_change, self.dirty_since) {
-            (Some(last), Some(first)) => {
-                Some((last + self.config.write_debounce).min(first + self.config.write_max_delay))
-            }
-            _ => None,
-        };
-        let due = match (debounced, self.urgent_since) {
-            (Some(left), Some(right)) => left.min(right),
-            (Some(due), None) | (None, Some(due)) => due,
-            (None, None) => return None,
-        };
-        Some(
-            self.write_backoff
-                .retry_at()
-                .map_or(due, |retry_at| due.max(retry_at)),
-        )
-    }
-
-    fn submit_writeback(&mut self) {
-        while let Some(plan) = self.sheet.take_writeback_plan() {
-            let request_id = plan.request_id;
-            if self
-                .storage
-                .submit(StorageCommand::WriteChunks {
-                    request_id,
-                    chunks: plan.chunks,
-                    metadata: plan.metadata,
-                })
-                .is_err()
-            {
-                self.sheet.fail_write(request_id);
-                self.disconnected();
-                return;
-            }
-        }
-        if !self.sheet.has_unsubmitted_writeback() {
-            self.last_change = None;
-            self.dirty_since = None;
-            self.urgent_since = None;
-        }
-    }
-
-    fn submit_close_flush_if_ready(&mut self) {
-        let CloseStage::Saving(flush_id) = self.close else {
-            return;
-        };
-        if self.sheet.has_pending_writeback() {
-            return;
-        }
-        if self
-            .storage
-            .submit(StorageCommand::Flush { flush_id })
-            .is_err()
-        {
-            self.disconnected();
-            return;
-        }
-        self.close = CloseStage::Flushing(flush_id);
-    }
-
-    fn next_wakeup(&self, now: Instant) -> Option<Duration> {
-        let writes = self.write_due_at();
-        let loads = self
-            .sheet
-            .has_deferred_loads()
-            .then(|| self.load_backoff.retry_at())
-            .flatten();
-        let reclaim = self.reclaim_busy.then(|| now + RECLAIM_INTERVAL);
-        [writes, loads, reclaim]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|at| at.saturating_duration_since(now))
-    }
-
-    fn stop_worker(&mut self) {
-        if matches!(self.close, CloseStage::Stopping | CloseStage::Stopped) {
-            return;
-        }
-        if self.storage.submit(StorageCommand::Shutdown).is_ok() {
-            self.close = CloseStage::Stopping;
-        } else {
-            self.disconnected();
-        }
-    }
-
-    fn disconnected(&mut self) {
-        if !self.storage_disconnected {
-            tracing::error!("storage worker disconnected");
-        }
-        self.storage_disconnected = true;
-        self.close = CloseStage::Stopped;
-        self.status =
-            "Storage worker disconnected; changes since the last save cannot be written".to_owned();
+        self.pending_edit = None;
+        self.close_requested = true;
+        self.close_pending = true;
+        self.commands.push(EngineCommand::Close);
     }
 
     // ----- Selection ---------------------------------------------------
@@ -804,22 +307,23 @@ impl WorkbookSession {
     }
 
     fn change_selection(&mut self, selection: Selection, reveal: Option<CellPosition>) {
-        if !matches!(self.close, CloseStage::Open) {
+        if self.state.close != CloseState::Open {
             return;
         }
         let _ = self.commit_edit(false);
-        self.cancel_pending();
+        self.pending_edit = None;
         self.selection = selection;
-        self.sheet.set_restore_point(selection.active());
         if let Some(position) = reveal {
             self.reveal = Some(position);
         }
+        self.send_view();
         self.sync_buffer();
     }
 
     // ----- Editing -----------------------------------------------------
 
     /// Starts editing the active cell, optionally replacing its content.
+    /// Waits for the cell's value if the engine has not sent it yet.
     pub fn begin_edit(&mut self, target: EditTarget, replacement: Option<String>) {
         if !self.accepts_edits() {
             return;
@@ -835,24 +339,45 @@ impl WorkbookSession {
             }
             let _ = self.commit_edit(false);
         }
-        match self.sheet.availability(position) {
-            CellAvailability::Ready(cell) => {
+        match self.view.availability(position) {
+            ViewAvailability::Ready(cell) => {
                 let current = cell.map_or_else(String::new, |cell| cell.value.input_text());
-                if let Err(error) = self.sheet.pin_cell(position) {
-                    self.status = format!("Cannot edit this cell: {error}");
-                    return;
-                }
                 self.edit_buffer = replacement.unwrap_or(current);
                 self.editing = Some(EditSession { position, target });
             }
-            CellAvailability::Loading(_) | CellAvailability::WorkbookOpening => {
-                self.set_pending(Pending::BeginEdit {
+            ViewAvailability::Loading | ViewAvailability::Opening => {
+                self.pending_edit = Some(PendingEdit {
                     position,
                     target,
                     replacement,
                 });
+                self.status = "Loading cells...".to_owned();
             }
-            CellAvailability::Unreadable(_) => self.report_unreadable(),
+            ViewAvailability::Unreadable => self.status = UNREADABLE.to_owned(),
+        }
+    }
+
+    fn resume_pending_edit(&mut self) {
+        let Some(pending) = &self.pending_edit else {
+            return;
+        };
+        if pending.position != self.selection.active() || !self.accepts_edits() {
+            self.pending_edit = None;
+            return;
+        }
+        match self.view.availability(pending.position) {
+            ViewAvailability::Loading | ViewAvailability::Opening => {}
+            ViewAvailability::Unreadable => {
+                self.pending_edit = None;
+                self.status = UNREADABLE.to_owned();
+            }
+            ViewAvailability::Ready(_) => {
+                let pending = self.pending_edit.take().expect("checked above");
+                if self.status == "Loading cells..." {
+                    self.status = "Ready".to_owned();
+                }
+                self.begin_edit(pending.target, pending.replacement);
+            }
         }
     }
 
@@ -862,482 +387,155 @@ impl WorkbookSession {
             return false;
         };
         let text = std::mem::take(&mut self.edit_buffer);
-        self.commit_text(editing.position, text, move_down);
-        self.sheet.unpin_cell(editing.position);
+        if let Some(id) = self.view.cell_id(editing.position) {
+            let value = (!text.is_empty()).then(|| Cell::new(CellValue::parse_editor_input(&text)));
+            let seq = self.next_seq();
+            self.view.edit(seq, id, value.clone());
+            self.commands.push(EngineCommand::Edit {
+                seq,
+                cell: id,
+                value,
+            });
+        }
+        if move_down && self.selection.active() == editing.position {
+            self.selection = self.selection.moved_by(1, 0);
+            self.reveal = Some(self.selection.active());
+            self.send_view();
+        }
         self.sync_buffer();
         true
     }
 
-    /// Abandons the editor buffer and any waiting interaction.
+    /// Abandons the editor buffer and any waiting edit.
     pub fn cancel_edit(&mut self) {
-        if let Some(editing) = self.editing.take() {
-            self.sheet.unpin_cell(editing.position);
-        }
-        self.cancel_pending();
+        self.editing = None;
+        self.pending_edit = None;
         self.sync_buffer();
-    }
-
-    fn commit_text(&mut self, position: CellPosition, text: String, move_down: bool) {
-        let change = input_change(position, &text);
-        match self.apply_recorded(vec![change], "edit") {
-            Ok(()) => {
-                if move_down && self.selection.active() == position {
-                    self.selection = self.selection.moved_by(1, 0);
-                    self.sheet.set_restore_point(self.selection.active());
-                    self.reveal = Some(self.selection.active());
-                }
-            }
-            Err(SheetError::ChunkNotReady(_) | SheetError::WorkbookNotOpen) => {
-                self.set_pending(Pending::Commit {
-                    position,
-                    text,
-                    move_down,
-                });
-            }
-            Err(SheetError::ChunkUnreadable(_)) => self.report_unreadable(),
-            Err(error) => {
-                tracing::error!(%error, ?position, "cell edit failed");
-                self.status = format!("Edit failed: {error}");
-            }
-        }
     }
 
     /// Clears every populated cell in the selection as one undoable step.
     pub fn clear_selection(&mut self) {
-        if !self.accepts_edits() || !self.sheet.is_open() {
+        if !self.accepts_edits() || !self.view.is_open() {
             return;
         }
         self.cancel_edit();
-        let region = self.selection.range();
-        let keys = self.sheet.allocated_chunks_in(region);
-        if keys.len() > self.config.max_range_chunks {
-            self.status = format!(
-                "The selection spans {} stored chunks; clear at most {} at a time",
-                keys.len(),
-                self.config.max_range_chunks
-            );
-            return;
-        }
-        match self.readiness(&keys) {
-            Readiness::Ready => self.clear_range_now(region),
-            Readiness::Waiting => self.set_pending(Pending::ClearRange { region, keys }),
-            Readiness::Unreadable => self.report_unreadable(),
-        }
-    }
-
-    fn clear_range_now(&mut self, region: CellRegion) {
-        let changes = match self.sheet.populated_cells_in(region) {
-            Ok(positions) => positions
-                .into_iter()
-                .map(CellChange::clear)
-                .collect::<Vec<_>>(),
-            Err(error) => {
-                self.status = format!("Could not clear: {error}");
-                return;
-            }
-        };
-        if let Err(error) = self.apply_recorded(changes, "clear") {
-            self.status = format!("Could not clear: {error}");
-        }
-        self.sync_buffer();
+        let seq = self.next_seq();
+        self.commands.push(EngineCommand::Clear {
+            seq,
+            region: self.selection.range(),
+            geometry: self.view.geometry().version,
+        });
     }
 
     // ----- Undo --------------------------------------------------------
 
     /// Reverts the most recent operation.
     pub fn undo(&mut self) {
-        self.step_history(Direction::Undo);
+        if !self.accepts_edits() || !self.view.is_open() {
+            return;
+        }
+        self.cancel_edit();
+        let seq = self.next_seq();
+        self.commands.push(EngineCommand::Undo { seq });
     }
 
     /// Re-applies the most recently undone operation.
     pub fn redo(&mut self) {
-        self.step_history(Direction::Redo);
-    }
-
-    fn step_history(&mut self, direction: Direction) {
-        if !self.accepts_edits() || !self.sheet.is_open() {
+        if !self.accepts_edits() || !self.view.is_open() {
             return;
         }
         self.cancel_edit();
-        let Some(transaction) = self.history.peek(direction) else {
-            return;
-        };
-        let changes = match &transaction.change {
-            Change::Cells { forward, inverse } => match direction {
-                Direction::Undo => inverse,
-                Direction::Redo => forward,
-            },
-            // A map swap needs no cell data, so it never waits for loads.
-            Change::Structure(_) => {
-                self.apply_history(direction);
-                return;
-            }
-        };
-        let mut keys = changes
-            .iter()
-            .filter_map(|change| self.sheet.chunk_key_of(change.position))
-            .collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys.dedup();
-        match self.readiness(&keys) {
-            Readiness::Ready => self.apply_history(direction),
-            Readiness::Waiting => self.set_pending(Pending::History { direction, keys }),
-            Readiness::Unreadable => self.report_unreadable(),
-        }
-    }
-
-    fn apply_history(&mut self, direction: Direction) {
-        let Some(transaction) = self.history.peek(direction) else {
-            return;
-        };
-        let label = transaction.label;
-        let applied = match &transaction.change {
-            Change::Cells { forward, inverse } => {
-                let changes = match direction {
-                    Direction::Undo => inverse.clone(),
-                    Direction::Redo => forward.clone(),
-                };
-                self.sheet.apply_changes(&changes).map(|_| ())
-            }
-            Change::Structure(edit) => {
-                let edit = edit.clone();
-                match direction {
-                    Direction::Undo => self.sheet.apply_axis(edit.axis, &edit.before, &[]),
-                    Direction::Redo => {
-                        self.sheet
-                            .apply_axis(edit.axis, &edit.after, &edit.detached);
-                    }
-                }
-                self.geometry_changed = true;
-                Ok(())
-            }
-        };
-        match applied {
-            Ok(()) => {
-                if let Some(transaction) = self.history.complete(direction) {
-                    self.selection = transaction.selection;
-                    self.sheet.set_restore_point(self.selection.active());
-                    self.reveal = Some(self.selection.active());
-                }
-                self.status = match direction {
-                    Direction::Undo => format!("Undid {label}"),
-                    Direction::Redo => format!("Redid {label}"),
-                };
-                self.sync_buffer();
-            }
-            Err(error) => {
-                self.status = match direction {
-                    Direction::Undo => format!("Could not undo: {error}"),
-                    Direction::Redo => format!("Could not redo: {error}"),
-                };
-            }
-        }
-    }
-
-    /// Records a transaction and lets the reclaimer clear deleted rows or
-    /// columns that undo can no longer bring back.
-    fn record(&mut self, transaction: Transaction) {
-        let evicted = self.history.record(transaction);
-        self.release(evicted);
-    }
-
-    fn clear_history(&mut self) {
-        let dropped = self.history.clear();
-        self.release(dropped);
-    }
-
-    fn release(&mut self, transactions: Vec<Transaction>) {
-        for transaction in transactions {
-            if let Change::Structure(edit) = transaction.change
-                && !edit.detached.is_empty()
-            {
-                self.sheet.release_detached(edit.axis, &edit.detached);
-            }
-        }
-    }
-
-    fn apply_recorded(
-        &mut self,
-        changes: Vec<CellChange>,
-        label: &'static str,
-    ) -> Result<(), SheetError> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let inverse = self.sheet.apply_changes(&changes)?;
-        let changed = changes
-            .iter()
-            .zip(inverse.iter().rev())
-            .any(|(change, previous)| change.cell != previous.cell);
-        if !changed {
-            return Ok(());
-        }
-        if changes.len() > self.config.max_undo_cells {
-            self.clear_history();
-            self.status = format!("This {label} was too large to undo");
-            return Ok(());
-        }
-        self.record(Transaction {
-            label,
-            change: Change::Cells {
-                forward: changes,
-                inverse,
-            },
-            selection: self.selection,
-        });
-        Ok(())
+        let seq = self.next_seq();
+        self.commands.push(EngineCommand::Redo { seq });
     }
 
     // ----- Rows and columns --------------------------------------------
 
     /// Inserts as many rows as the selection is tall, above it.
     pub fn insert_rows(&mut self) {
-        self.restructure(DimensionAxis::Row, Restructure::Insert);
+        self.restructure(DimensionAxis::Row, true);
     }
 
     /// Deletes the rows the selection spans.
     pub fn delete_rows(&mut self) {
-        self.restructure(DimensionAxis::Row, Restructure::Delete);
+        self.restructure(DimensionAxis::Row, false);
     }
 
     /// Inserts as many columns as the selection is wide, to its left.
     pub fn insert_columns(&mut self) {
-        self.restructure(DimensionAxis::Column, Restructure::Insert);
+        self.restructure(DimensionAxis::Column, true);
     }
 
     /// Deletes the columns the selection spans.
     pub fn delete_columns(&mut self) {
-        self.restructure(DimensionAxis::Column, Restructure::Delete);
+        self.restructure(DimensionAxis::Column, false);
     }
 
-    fn restructure(&mut self, axis: DimensionAxis, kind: Restructure) {
-        if !self.accepts_edits() || !self.sheet.is_open() {
+    fn restructure(&mut self, axis: DimensionAxis, insert: bool) {
+        if !self.accepts_edits() || !self.view.is_open() {
             return;
         }
         let _ = self.commit_edit(false);
-        self.cancel_pending();
+        self.pending_edit = None;
         let range = self.selection.range();
         let (at, count) = match axis {
             DimensionAxis::Row => (range.start_row, range.end_row - range.start_row),
             DimensionAxis::Column => (range.start_column, range.end_column - range.start_column),
         };
-        let result = match kind {
-            Restructure::Insert => self.sheet.insert(axis, at, count),
-            Restructure::Delete => self.sheet.delete(axis, at, count),
-        };
-        let noun = match (axis, count) {
-            (DimensionAxis::Row, 1) => "row",
-            (DimensionAxis::Row, _) => "rows",
-            (DimensionAxis::Column, 1) => "column",
-            (DimensionAxis::Column, _) => "columns",
-        };
-        let (verb, label) = match (kind, axis) {
-            (Restructure::Insert, DimensionAxis::Row) => ("Inserted", "insert rows"),
-            (Restructure::Insert, DimensionAxis::Column) => ("Inserted", "insert columns"),
-            (Restructure::Delete, DimensionAxis::Row) => ("Deleted", "delete rows"),
-            (Restructure::Delete, DimensionAxis::Column) => ("Deleted", "delete columns"),
-        };
-        match result {
-            Ok(edit) => {
-                // `None` means nothing at or after the edit had content, so
-                // the sheet looks the same and there is nothing to undo.
-                if let Some(edit) = edit {
-                    self.record_structure(label, edit);
-                }
-                self.status = format!("{verb} {count} {noun}");
-                self.sync_buffer();
+        let seq = self.next_seq();
+        let geometry = self.view.geometry().version;
+        self.commands.push(if insert {
+            EngineCommand::Insert {
+                seq,
+                axis,
+                at,
+                count,
+                geometry,
             }
-            Err(SheetError::ContentWouldLeaveSheet { axis }) => {
-                self.status = format!(
-                    "Can't insert here: data would be pushed past the last {axis} of the sheet"
-                );
+        } else {
+            EngineCommand::Delete {
+                seq,
+                axis,
+                at,
+                count,
+                geometry,
             }
-            Err(error) => self.status = format!("Could not {label}: {error}"),
-        }
-    }
-
-    fn record_structure(&mut self, label: &'static str, edit: StructureEdit) {
-        self.geometry_changed = true;
-        self.record(Transaction {
-            label,
-            change: Change::Structure(edit),
-            selection: self.selection,
         });
-    }
-
-    /// Clears stored cells of deleted rows or columns that undo can no
-    /// longer restore, a few chunks per call.
-    fn reclaim(&mut self) {
-        self.reclaim_busy = false;
-        if self.pending.is_some() || !self.sheet.has_reclaim_work() {
-            return;
-        }
-        for _ in 0..RECLAIM_STEPS_PER_POLL {
-            match self.sheet.reclaim_step() {
-                ReclaimStep::Idle => return,
-                ReclaimStep::Progress => {}
-                ReclaimStep::Waiting(_) => {
-                    // The chunk is pinned; planning again submits its load,
-                    // and the load's completion wakes the next poll.
-                    if let Some(region) = self.planned_region {
-                        self.plan_visible_region(region);
-                    }
-                    return;
-                }
-            }
-        }
-        self.reclaim_busy = self.sheet.has_reclaim_work();
     }
 
     // ----- Dimensions --------------------------------------------------
 
-    /// Sets a row height; returns whether the model changed.
+    /// Sets a row height; returns whether the view changed.
     pub fn set_row_height(&mut self, row: u64, height: f32) -> bool {
-        let result = self.sheet.set_row_height(row, height);
-        self.dimension_result(result)
+        self.resize(DimensionAxis::Row, row, height)
     }
 
-    /// Sets a column width; returns whether the model changed.
+    /// Sets a column width; returns whether the view changed.
     pub fn set_column_width(&mut self, column: u64, width: f32) -> bool {
-        let result = self.sheet.set_column_width(column, width);
-        self.dimension_result(result)
+        self.resize(DimensionAxis::Column, column, width)
     }
 
-    fn dimension_result(&mut self, result: Result<bool, SheetError>) -> bool {
-        match result {
-            Ok(changed) => {
-                self.geometry_changed |= changed;
-                changed
-            }
-            Err(error) => {
-                self.status = format!("Could not resize: {error}");
-                false
-            }
+    fn resize(&mut self, axis: DimensionAxis, index: u64, size: f32) -> bool {
+        if !self.accepts_edits() || !self.view.is_open() {
+            return false;
         }
-    }
-
-    // ----- Pending interactions ----------------------------------------
-
-    fn set_pending(&mut self, pending: Pending) {
-        self.cancel_pending();
-        self.pin(&pending);
-        self.pending = Some(pending);
-        self.status = "Loading cells...".to_owned();
-    }
-
-    fn cancel_pending(&mut self) {
-        if let Some(pending) = self.pending.take() {
-            self.unpin(&pending);
-        }
-    }
-
-    fn pin(&mut self, pending: &Pending) {
-        match pending {
-            Pending::BeginEdit { position, .. } | Pending::Commit { position, .. } => {
-                if self.sheet.is_open() {
-                    let _ = self.sheet.pin_cell(*position);
-                }
-            }
-            Pending::ClearRange { keys, .. } | Pending::History { keys, .. } => {
-                for key in keys {
-                    self.sheet.pin_chunk(*key);
-                }
-            }
-        }
-    }
-
-    fn unpin(&mut self, pending: &Pending) {
-        match pending {
-            Pending::BeginEdit { position, .. } | Pending::Commit { position, .. } => {
-                self.sheet.unpin_cell(*position);
-            }
-            Pending::ClearRange { keys, .. } | Pending::History { keys, .. } => {
-                for key in keys {
-                    self.sheet.unpin_chunk(*key);
-                }
-            }
-        }
-    }
-
-    fn readiness(&self, keys: &[ChunkKey]) -> Readiness {
-        if !self.sheet.is_open() {
-            return Readiness::Waiting;
-        }
-        if self.sheet.first_unreadable(keys.iter().copied()).is_some() {
-            return Readiness::Unreadable;
-        }
-        if self
-            .sheet
-            .keys_requiring_load(keys.iter().copied())
-            .is_empty()
-        {
-            Readiness::Ready
-        } else {
-            Readiness::Waiting
-        }
-    }
-
-    fn resume_pending(&mut self) {
-        let Some(pending) = self.pending.clone() else {
-            return;
+        let Some(id) = self.view.id_of(axis, index) else {
+            return false;
         };
-        let keys = match &pending {
-            Pending::BeginEdit { position, .. } | Pending::Commit { position, .. } => {
-                self.sheet.chunk_key_of(*position).into_iter().collect()
-            }
-            Pending::ClearRange { keys, .. } | Pending::History { keys, .. } => keys.clone(),
-        };
-        match self.readiness(&keys) {
-            Readiness::Waiting => {}
-            Readiness::Unreadable => {
-                self.cancel_pending();
-                self.report_unreadable();
-            }
-            Readiness::Ready => {
-                self.cancel_pending();
-                self.status = "Ready".to_owned();
-                match pending {
-                    Pending::BeginEdit {
-                        position,
-                        target,
-                        replacement,
-                    } => {
-                        if self.selection.active() == position {
-                            self.begin_edit(target, replacement);
-                        }
-                    }
-                    Pending::Commit {
-                        position,
-                        text,
-                        move_down,
-                    } => self.commit_text(position, text, move_down),
-                    Pending::ClearRange { region, .. } => self.clear_range_now(region),
-                    Pending::History { direction, .. } => self.apply_history(direction),
-                }
-            }
+        if !self.view.resize(axis, id, size) {
+            return false;
         }
-    }
-
-    fn report_unreadable(&mut self) {
-        self.status =
-            "These cells could not be read from disk and are read-only until the workbook is reopened"
-                .to_owned();
+        self.geometry_changed = true;
+        self.commands.push(EngineCommand::Resize { axis, id, size });
+        true
     }
 
     fn sync_buffer(&mut self) {
         if self.editing.is_none() {
-            self.edit_buffer = match self.sheet.availability(self.selection.active()) {
-                CellAvailability::Ready(Some(cell)) => cell.value.input_text(),
+            self.edit_buffer = match self.view.availability(self.selection.active()) {
+                ViewAvailability::Ready(Some(cell)) => cell.value.input_text(),
                 _ => String::new(),
             };
         }
-    }
-}
-
-fn input_change(position: CellPosition, input: &str) -> CellChange {
-    if input.is_empty() {
-        CellChange::clear(position)
-    } else {
-        CellChange::set(position, Cell::new(CellValue::parse_editor_input(input)))
     }
 }

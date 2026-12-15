@@ -1,20 +1,21 @@
 //! The eframe/egui shell. It translates input into session commands, paints
 //! the grid through the renderer, and owns only widget-level state (resize
-//! drags, scrollbars, focus). Workbook behavior lives in `spreadsheet-session`.
+//! drags, scrollbars, focus). The workbook lives on the engine thread; the
+//! session is the screen's side of it.
 
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver},
-    time::Instant,
 };
 
 use eframe::egui;
-use spreadsheet_core::{CellPosition, Selection, SheetView};
+use spreadsheet_core::{CellPosition, EngineEvent, Selection, SheetView};
+use spreadsheet_engine::{EngineConfig, EngineHandle, StorageStart, spawn_engine};
 use spreadsheet_renderer::{
     CELL_TEXT_PADDING, GridOverlay, RendererController, ResizeHandle, cell_font, column_label,
 };
-use spreadsheet_session::{CloseState, EditTarget, SessionConfig, WorkbookSession};
-use spreadsheet_storage::{NativeWorkerHandle, StorageEvent, spawn_native_worker_for_path};
+use spreadsheet_session::{CloseState, EditTarget, WorkbookSession};
+use spreadsheet_storage::spawn_native_worker_for_path;
 
 const DEFAULT_WORKBOOK_FILE: &str = "workbook.redb";
 const WORKBOOK_PATH_ENV: &str = "EXCEL_RUST_WORKBOOK";
@@ -27,8 +28,8 @@ const EDITOR_INSET: f32 = 2.0;
 
 pub struct SpreadsheetApp {
     session: WorkbookSession,
-    worker: Option<NativeWorkerHandle>,
-    storage_events: Receiver<StorageEvent>,
+    engine: Option<EngineHandle>,
+    engine_events: Receiver<Vec<EngineEvent>>,
     rendering: RendererController,
     resize: Option<ResizeSession>,
     resize_press_consumed: bool,
@@ -49,26 +50,39 @@ impl SpreadsheetApp {
         // Excel; spreadsheet zoom stays on Ctrl+wheel and the View menu.
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
-        let (event_sender, storage_events) = mpsc::channel();
+        let (event_sender, engine_events) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
-        let (storage, worker) = spawn_native_worker_for_path(workbook_path(), move |event| {
-            if event_sender.send(event).is_ok() {
-                tracing::trace!(repaint_reason = "storage completion", "requesting repaint");
-                repaint.request_repaint();
-            }
-        })?;
-        let session = WorkbookSession::new(
-            Box::new(storage),
-            SessionConfig {
+        let path = workbook_path();
+        let engine = spawn_engine(
+            EngineConfig {
                 seed_new_workbook: demonstration_cells(),
-                ..SessionConfig::default()
+                ..EngineConfig::default()
             },
-        );
+            move |events| {
+                let (port, worker) =
+                    spawn_native_worker_for_path(path, move |event| events.send(event))?;
+                Ok(StorageStart {
+                    port: Box::new(port),
+                    join: Box::new(move || {
+                        if let Err(error) = worker.join() {
+                            tracing::error!(%error, "storage worker stopped with an error");
+                        }
+                    }),
+                })
+            },
+            move |batch| {
+                if event_sender.send(batch).is_ok() {
+                    tracing::trace!(repaint_reason = "engine events", "requesting repaint");
+                    repaint.request_repaint();
+                }
+            },
+        )?;
+        let session = WorkbookSession::new();
         let rendering = RendererController::new(session.sheet());
         Ok(Self {
             session,
-            worker: Some(worker),
-            storage_events,
+            engine: Some(engine),
+            engine_events,
             rendering,
             resize: None,
             resize_press_consumed: false,
@@ -97,10 +111,8 @@ impl SpreadsheetApp {
         if self.exit_sent || !self.session.ready_to_exit() {
             return;
         }
-        if let Some(worker) = self.worker.take()
-            && let Err(error) = worker.join()
-        {
-            tracing::error!(%error, "storage worker stopped with an error");
+        if let Some(engine) = self.engine.take() {
+            engine.join();
         }
         self.exit_sent = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -542,7 +554,7 @@ impl SpreadsheetApp {
             .session
             .selection_stats()
             .and_then(|stats| stats.status_text());
-        let stats = self.session.sheet().cache_stats();
+        let stats = self.session.engine_state();
         ui.horizontal(|ui| {
             ui.label(self.session.status());
             ui.separator();
@@ -566,7 +578,7 @@ impl SpreadsheetApp {
                     ui.separator();
                     ui.label(totals);
                 }
-                if self.session.sheet().has_pending_writeback() {
+                if stats.unsaved {
                     ui.separator();
                     ui.label("Unsaved changes");
                 }
@@ -578,13 +590,26 @@ impl SpreadsheetApp {
         let _ = self.session.commit_edit(false);
         self.session.save();
     }
+
+    /// Hands this frame's commands to the engine thread.
+    fn send_commands(&mut self) {
+        let commands = self.session.take_commands();
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        for command in commands {
+            if !engine.send(command) {
+                tracing::error!("the engine thread has stopped");
+                break;
+            }
+        }
+    }
 }
 
 impl eframe::App for SpreadsheetApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        while let Ok(event) = self.storage_events.try_recv() {
-            self.session.handle_storage_event(event, now);
+        while let Ok(batch) = self.engine_events.try_recv() {
+            self.session.apply_events(batch);
         }
         if ctx.input(|input| input.viewport().close_requested())
             && !self.exit_sent
@@ -593,7 +618,7 @@ impl eframe::App for SpreadsheetApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.session.request_close();
         }
-        let _ = self.session.poll(now);
+        self.send_commands();
         self.apply_view_requests();
         self.exit_if_ready(ctx);
     }
@@ -608,10 +633,8 @@ impl eframe::App for SpreadsheetApp {
             self.grid_ui(ui, grid_height);
             self.status_bar(ui);
         });
-        // Record this frame's edits and wake up when debounced work is due.
-        if let Some(delay) = self.session.poll(Instant::now()) {
-            ui.ctx().request_repaint_after(delay);
-        }
+        // The engine wakes the screen when it has something to show.
+        self.send_commands();
         self.exit_if_ready(ui.ctx());
     }
 
@@ -620,11 +643,8 @@ impl eframe::App for SpreadsheetApp {
     }
 
     fn on_exit(&mut self) {
-        if let Some(worker) = self.worker.take()
-            && let Err(error) = worker.shutdown()
-        {
-            tracing::error!(%error, "storage worker shutdown failed");
-        }
+        // Dropping the handle asks the engine to save and close on its own.
+        self.engine = None;
     }
 }
 

@@ -7,8 +7,11 @@ rust-version = "1.97"
 
 [dependencies]
 spreadsheet-core = { path = "../spreadsheet-core" }
+
+[dev-dependencies]
+spreadsheet-engine = { path = "../spreadsheet-engine" }
 spreadsheet-storage = { path = "../spreadsheet-storage" }
-tracing = "0.1.44"
+tempfile = "3.23.0"
 
 [lints.rust]
 unsafe_code = "forbid"

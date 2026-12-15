@@ -22,11 +22,12 @@ pub type CommandSeq = u64;
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineCommand {
     /// What the screen shows. The engine loads the region's chunks and sends
-    /// them, keeps the active cell's chunk loaded, saves the active cell as
-    /// the restore point, records the selection with undo steps, and keeps
-    /// [`EngineEvent::SelectionStats`] current for it.
+    /// them, keeps the active cell's chunk loaded and sent, saves the active
+    /// cell as the restore point, records the selection with undo steps, and
+    /// keeps [`EngineEvent::SelectionStats`] current for it. `region` is
+    /// `None` until the screen has laid out its grid.
     View {
-        region: CellRegion,
+        region: Option<CellRegion>,
         selection: Selection,
     },
     /// Sets (`Some`) or clears (`None`) one cell.

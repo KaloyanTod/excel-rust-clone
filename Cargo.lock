@@ -727,6 +727,7 @@ dependencies = [
  "eframe",
  "egui",
  "spreadsheet-core",
+ "spreadsheet-engine",
  "spreadsheet-renderer",
  "spreadsheet-session",
  "spreadsheet-storage",
@@ -2780,6 +2781,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spreadsheet-engine"
+version = "0.1.0"
+dependencies = [
+ "spreadsheet-core",
+ "spreadsheet-storage",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "spreadsheet-renderer"
 version = "0.1.0"
 dependencies = [
@@ -2793,8 +2804,9 @@ name = "spreadsheet-session"
 version = "0.1.0"
 dependencies = [
  "spreadsheet-core",
+ "spreadsheet-engine",
  "spreadsheet-storage",
- "tracing",
+ "tempfile",
 ]
 
 [[package]]

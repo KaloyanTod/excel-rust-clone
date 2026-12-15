@@ -1,18 +1,18 @@
-//! UI-agnostic workbook session.
+//! The screen's side of an open workbook.
 //!
-//! [`WorkbookSession`] sits between a GUI shell and the storage worker. It
-//! owns the paged sheet, selection, editing, undo history, debounced
-//! writeback with retry backoff, and the close protocol, so all of that is
-//! testable without a window.
+//! [`WorkbookSession`] owns the selection, the editor and a
+//! [`spreadsheet_core::ViewCache`] of what the grid shows. It sends
+//! [`spreadsheet_core::EngineCommand`]s to the engine, which owns the
+//! workbook, and applies the engine's [`spreadsheet_core::EngineEvent`]s. It
+//! depends on neither storage nor the engine, so the screen cannot block on
+//! either.
 
 #![forbid(unsafe_code)]
 
-mod backoff;
-mod history;
 mod session;
 
-pub use session::{CloseState, EditSession, EditTarget, SessionConfig, WorkbookSession};
-pub use spreadsheet_core::{Coverage, SelectionStats};
+pub use session::{EditSession, EditTarget, WorkbookSession};
+pub use spreadsheet_core::{CloseState, Coverage, EngineState, SelectionStats};
 
 #[cfg(test)]
 mod tests;

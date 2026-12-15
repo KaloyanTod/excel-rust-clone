@@ -1,3 +1,6 @@
+//! End-to-end tests: the screen-side session and the engine run in lockstep
+//! against a recording storage port, as the app runs them on two threads.
+
 use std::{
     cell::{Cell as Flag, RefCell},
     rc::Rc,
@@ -7,14 +10,15 @@ use std::{
 
 use spreadsheet_core::{
     CacheConfig, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, ErrorKind,
-    LoadedChunk, LocalCellPosition, SHEET_ROWS, SheetView,
+    LoadedChunk, LocalCellPosition, SHEET_ROWS, SheetView, ViewAvailability, VirtualSheet,
 };
+use spreadsheet_engine::{Engine, EngineConfig};
 use spreadsheet_storage::{
     LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
     StorageEvent, StoragePort, StorageSubmitError, UnreadableChunk, WriteResult,
 };
 
-use crate::{CloseState, Coverage, EditTarget, SessionConfig, WorkbookSession};
+use crate::{CloseState, Coverage, EditSession, EditTarget, SelectionStats, WorkbookSession};
 
 #[derive(Clone, Default)]
 struct Recorder {
@@ -38,42 +42,225 @@ impl Recorder {
     }
 }
 
+/// The screen and the engine, with every message delivered at once.
+struct Harness {
+    session: WorkbookSession,
+    engine: Engine,
+}
+
+impl Harness {
+    fn new(recorder: Recorder, config: EngineConfig) -> Self {
+        Self {
+            session: WorkbookSession::new(),
+            engine: Engine::new(Box::new(recorder), config),
+        }
+    }
+
+    /// Delivers commands and events until both sides are quiet, then checks
+    /// that the screen shows what the engine holds.
+    fn pump(&mut self) {
+        loop {
+            let commands = self.session.take_commands();
+            for command in &commands {
+                self.engine.handle_command(command.clone());
+            }
+            let events = self.engine.take_events();
+            if commands.is_empty() && events.is_empty() {
+                break;
+            }
+            self.session.apply_events(events);
+        }
+        self.check_view();
+    }
+
+    fn check_view(&self) {
+        if self.session.sheet().pending_edits() > 0 {
+            return;
+        }
+        for row in 0..12 {
+            for column in 0..8 {
+                let position = CellPosition::new(row, column);
+                if let ViewAvailability::Ready(shown) = self.session.sheet().availability(position)
+                    && let spreadsheet_core::CellAvailability::Ready(held) =
+                        self.engine.sheet().availability(position)
+                {
+                    assert_eq!(shown, held, "the screen disagrees at {position:?}");
+                }
+            }
+        }
+    }
+
+    fn handle_storage_event(&mut self, event: StorageEvent, now: Instant) {
+        self.engine.handle_storage_event(event, now);
+        self.pump();
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<Duration> {
+        self.pump();
+        let wakeup = self.engine.poll(now);
+        self.pump();
+        wakeup
+    }
+
+    fn sheet(&self) -> &VirtualSheet {
+        self.engine.sheet()
+    }
+
+    fn status(&self) -> &str {
+        self.session.status()
+    }
+
+    fn select(&mut self, position: CellPosition) {
+        self.session.select(position);
+        self.pump();
+    }
+
+    fn extend_selection_to(&mut self, position: CellPosition) {
+        self.session.extend_selection_to(position);
+        self.pump();
+    }
+
+    fn move_selection(&mut self, rows: i64, columns: i64, extend: bool) {
+        self.session.move_selection(rows, columns, extend);
+        self.pump();
+    }
+
+    fn plan_visible_region(&mut self, region: CellRegion) {
+        self.session.plan_visible_region(region);
+        self.pump();
+    }
+
+    fn begin_edit(&mut self, target: EditTarget, replacement: Option<String>) {
+        self.session.begin_edit(target, replacement);
+        self.pump();
+    }
+
+    fn commit_edit(&mut self, move_down: bool) -> bool {
+        let committed = self.session.commit_edit(move_down);
+        self.pump();
+        committed
+    }
+
+    fn clear_selection(&mut self) {
+        self.session.clear_selection();
+        self.pump();
+    }
+
+    fn undo(&mut self) {
+        self.session.undo();
+        self.pump();
+    }
+
+    fn redo(&mut self) {
+        self.session.redo();
+        self.pump();
+    }
+
+    fn insert_rows(&mut self) {
+        self.session.insert_rows();
+        self.pump();
+    }
+
+    fn delete_rows(&mut self) {
+        self.session.delete_rows();
+        self.pump();
+    }
+
+    fn delete_columns(&mut self) {
+        self.session.delete_columns();
+        self.pump();
+    }
+
+    fn set_row_height(&mut self, row: u64, height: f32) -> bool {
+        let changed = self.session.set_row_height(row, height);
+        self.pump();
+        changed
+    }
+
+    fn request_close(&mut self) {
+        self.session.request_close();
+        self.pump();
+    }
+
+    fn editing(&self) -> Option<EditSession> {
+        self.session.editing()
+    }
+
+    fn edit_buffer(&self) -> &str {
+        self.session.edit_buffer()
+    }
+
+    fn is_waiting_for_data(&self) -> bool {
+        self.session.is_waiting_for_data()
+    }
+
+    fn can_undo(&self) -> bool {
+        self.session.can_undo()
+    }
+
+    fn can_redo(&self) -> bool {
+        self.session.can_redo()
+    }
+
+    fn close_state(&self) -> CloseState {
+        self.session.close_state()
+    }
+
+    fn ready_to_exit(&self) -> bool {
+        self.session.ready_to_exit()
+    }
+
+    fn active_cell(&self) -> CellPosition {
+        self.session.active_cell()
+    }
+
+    fn take_reveal(&mut self) -> Option<CellPosition> {
+        self.session.take_reveal()
+    }
+
+    fn take_geometry_changed(&mut self) -> bool {
+        self.session.take_geometry_changed()
+    }
+
+    fn selection_stats(&self) -> Option<SelectionStats> {
+        self.session.selection_stats()
+    }
+}
+
 const A1: CellPosition = CellPosition::new(0, 0);
 const B2: CellPosition = CellPosition::new(1, 1);
 const C3: CellPosition = CellPosition::new(2, 2);
 
-fn config() -> SessionConfig {
-    SessionConfig {
+fn config() -> EngineConfig {
+    EngineConfig {
         cache: CacheConfig {
             max_estimated_decoded_bytes: 64 * 1024 * 1024,
             prefetch_chunk_margin: 0,
         },
-        ..SessionConfig::default()
+        ..EngineConfig::default()
     }
 }
 
-fn open_with(
-    config: SessionConfig,
-    allocated: &[ChunkKey],
-) -> (WorkbookSession, Recorder, Instant) {
+fn opened(allocated: &[ChunkKey]) -> StorageEvent {
+    StorageEvent::Opened(Box::new(OpenResult {
+        result: Ok(OpenedWorkbook {
+            metadata: None,
+            allocated_chunks: allocated.iter().copied().collect(),
+            chunk_summaries: Default::default(),
+            chunk_totals: Default::default(),
+        }),
+    }))
+}
+
+fn open_with(config: EngineConfig, allocated: &[ChunkKey]) -> (Harness, Recorder, Instant) {
     let recorder = Recorder::default();
-    let mut session = WorkbookSession::new(Box::new(recorder.clone()), config);
+    let mut session = Harness::new(recorder.clone(), config);
     let now = Instant::now();
-    session.handle_storage_event(
-        StorageEvent::Opened(Box::new(OpenResult {
-            result: Ok(OpenedWorkbook {
-                metadata: None,
-                allocated_chunks: allocated.iter().copied().collect(),
-                chunk_summaries: Default::default(),
-                chunk_totals: Default::default(),
-            }),
-        })),
-        now,
-    );
+    session.handle_storage_event(opened(allocated), now);
     (session, recorder, now)
 }
 
-fn open(allocated: &[ChunkKey]) -> (WorkbookSession, Recorder, Instant) {
+fn open(allocated: &[ChunkKey]) -> (Harness, Recorder, Instant) {
     open_with(config(), allocated)
 }
 
@@ -81,7 +268,7 @@ fn text(value: &str) -> Cell {
     Cell::new(CellValue::Text(value.to_owned()))
 }
 
-fn type_into(session: &mut WorkbookSession, position: CellPosition, input: &str) {
+fn type_into(session: &mut Harness, position: CellPosition, input: &str) {
     session.select(position);
     session.begin_edit(EditTarget::Cell, Some(input.to_owned()));
     assert!(session.commit_edit(false), "edit at {position:?} commits");
@@ -482,9 +669,8 @@ fn close_persists_the_selection_restore_point() {
 #[test]
 fn reopening_restores_the_saved_selection() {
     let recorder = Recorder::default();
-    let mut session = WorkbookSession::new(Box::new(recorder), config());
-    let mut metadata =
-        spreadsheet_core::VirtualSheet::new(CacheConfig::default()).metadata_snapshot();
+    let mut session = Harness::new(recorder, config());
+    let mut metadata = VirtualSheet::new(CacheConfig::default()).metadata_snapshot();
     metadata.active_cell = CellPosition::new(40, 3);
     session.handle_storage_event(
         StorageEvent::Opened(Box::new(OpenResult {
@@ -535,7 +721,7 @@ fn disconnected_storage_allows_exit() {
 #[test]
 fn a_failed_open_keeps_the_window_until_close_is_requested() {
     let recorder = Recorder::default();
-    let mut session = WorkbookSession::new(Box::new(recorder.clone()), config());
+    let mut session = Harness::new(recorder.clone(), config());
     let now = Instant::now();
     session.handle_storage_event(
         StorageEvent::Opened(Box::new(OpenResult {
@@ -591,7 +777,7 @@ fn the_edit_buffer_shows_general_formatted_numbers() {
 
 #[test]
 fn new_workbooks_are_seeded_without_undo_history() {
-    let seeded = SessionConfig {
+    let seeded = EngineConfig {
         seed_new_workbook: vec![(A1, "hello".to_owned())],
         ..config()
     };
@@ -650,7 +836,7 @@ fn an_edit_during_an_in_flight_write_is_written_after_the_acknowledgement() {
     );
 }
 
-fn cell(session: &WorkbookSession, row: u64, column: u64) -> Option<&Cell> {
+fn cell(session: &Harness, row: u64, column: u64) -> Option<&Cell> {
     session.sheet().cell(CellPosition::new(row, column))
 }
 
@@ -730,7 +916,7 @@ fn an_insert_that_would_push_data_off_the_sheet_is_refused() {
 
 #[test]
 fn deletes_that_leave_undo_history_are_reclaimed_in_the_background() {
-    let shallow = SessionConfig {
+    let shallow = EngineConfig {
         undo_depth: 1,
         ..config()
     };
@@ -832,7 +1018,6 @@ fn selection_stats_load_the_stored_chunks_they_need() {
     let (mut session, recorder, now) = open(&[key]);
     let far = CellPosition::new(1_000_000, 0);
     session.plan_visible_region(visible(far));
-    let _ = recorder.take();
 
     session.select(A1);
     session.extend_selection_to(CellPosition::new(9, 0));
@@ -844,8 +1029,10 @@ fn selection_stats_load_the_stored_chunks_they_need() {
         "the chunk is not loaded yet"
     );
     let requests = load_requests(&recorder.take());
-    let (request_id, view_epoch, keys) = requests.last().expect("the chunk is requested").clone();
-    assert!(keys.contains(&key), "{keys:?}");
+    let (request_id, view_epoch, _) = requests
+        .into_iter()
+        .find(|(_, _, keys)| keys.contains(&key))
+        .expect("the chunk is requested");
 
     let mut data = DecodedChunk::default();
     for row in 0..3 {
