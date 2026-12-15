@@ -974,6 +974,104 @@ impl VirtualSheet {
         self.dimensions_changed(changed)
     }
 
+    /// Sets the size of the row or column with permanent `id`. A row or
+    /// column that is no longer shown is left alone.
+    pub fn set_size(
+        &mut self,
+        axis: DimensionAxis,
+        id: u64,
+        size: f32,
+    ) -> Result<bool, SheetError> {
+        self.ensure_open()?;
+        if self.axis_map(axis).visible_of(id).is_none() {
+            return Ok(false);
+        }
+        let sizes = match axis {
+            DimensionAxis::Row => self.dimensions.rows_mut(),
+            DimensionAxis::Column => self.dimensions.columns_mut(),
+        };
+        let changed = sizes.set(axis, id, size)?;
+        self.dimensions_changed(changed)
+    }
+
+    /// The permanent ID of the cell shown at `position`.
+    #[must_use]
+    pub fn cell_id(&self, position: CellPosition) -> Option<CellId> {
+        Some(CellId::new(
+            self.rows.id_of(position.row)?,
+            self.columns.id_of(position.column)?,
+        ))
+    }
+
+    /// Where the cell with permanent `id` is shown, or `None` once its row
+    /// or column was deleted.
+    #[must_use]
+    pub fn position_of(&self, id: CellId) -> Option<CellPosition> {
+        Some(CellPosition::new(
+            self.rows.visible_of(id.row)?,
+            self.columns.visible_of(id.column)?,
+        ))
+    }
+
+    /// Row and column maps and sizes for the screen.
+    #[must_use]
+    pub fn geometry(&self, version: u64) -> crate::Geometry {
+        crate::Geometry {
+            version,
+            shape: self.chunk_shape,
+            rows: self.rows.clone(),
+            columns: self.columns.clone(),
+            dimensions: self.dimensions.clone(),
+        }
+    }
+
+    /// Chunks covering `region`, widened by `margin` chunks on every side,
+    /// without duplicates and capped at `limit` keys.
+    #[must_use]
+    pub fn view_keys(&self, region: CellRegion, margin: u64, limit: usize) -> Vec<ChunkKey> {
+        let maximum = self.chunk_shape.maximum_key();
+        let mut seen = HashSet::new();
+        let mut keys = Vec::new();
+        for bounds in self.region_chunk_bounds(region) {
+            let widened = ChunkBounds {
+                start_row: bounds.start_row.saturating_sub(margin),
+                end_row: bounds.end_row.saturating_add(margin).min(maximum.row_block),
+                start_column: bounds.start_column.saturating_sub(margin),
+                end_column: bounds
+                    .end_column
+                    .saturating_add(margin)
+                    .min(maximum.column_block),
+            };
+            for key in collect_keys(widened, limit.saturating_sub(keys.len())) {
+                if seen.insert(key) {
+                    keys.push(key);
+                }
+            }
+            if keys.len() >= limit {
+                break;
+            }
+        }
+        keys
+    }
+
+    /// What the screen may show for `key`: its resident cells, confirmed
+    /// emptiness, or unreadability. `None` while it is unknown (not loaded).
+    #[must_use]
+    pub fn view_chunk(&self, key: ChunkKey) -> Option<crate::ViewChunk> {
+        if self.open_state != OpenState::Open {
+            return None;
+        }
+        if let Some(entry) = self.cache.peek(&key) {
+            Some(crate::ViewChunk::Data(Arc::clone(&entry.data)))
+        } else if self.unreadable.contains(&key) {
+            Some(crate::ViewChunk::Unreadable)
+        } else if self.directory.contains(&key) {
+            None
+        } else {
+            Some(crate::ViewChunk::Empty)
+        }
+    }
+
     fn dimensions_changed(&mut self, changed: bool) -> Result<bool, SheetError> {
         if changed {
             self.document_changed();
@@ -2918,6 +3016,48 @@ mod tests {
             }],
         );
         assert_eq!(reopened.cell(at(14, 0)), Some(&text("b")));
+    }
+
+    // ----- Screen helpers -----------------------------------------------
+
+    #[test]
+    fn ids_sizes_and_view_chunks_for_the_screen() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        sheet.commit_input(at(5, 1), "x").expect("edit");
+        let id = sheet.cell_id(at(5, 1)).expect("mapped");
+        let row_id = id.row;
+        assert!(sheet.set_size(DimensionAxis::Row, row_id, 40.0).expect("valid"));
+        let _ = sheet
+            .insert(DimensionAxis::Row, 0, 2)
+            .expect("insert")
+            .expect("moves");
+        assert_eq!(sheet.position_of(id), Some(at(7, 1)));
+        assert_eq!(sheet.row_height(7), 40.0, "the size followed its row");
+        let _ = sheet.delete(DimensionAxis::Row, 7, 1).expect("delete");
+        assert_eq!(sheet.position_of(id), None, "deleted");
+        assert!(
+            !sheet.set_size(DimensionAxis::Row, row_id, 50.0).expect("valid"),
+            "deleted rows keep their size"
+        );
+
+        let region = CellRegion::new(0, 10, 0, 3).expect("region");
+        let keys = sheet.view_keys(region, 1, 100);
+        assert!(keys.contains(&ChunkKey::new(0, 0)));
+        assert!(keys.contains(&ChunkKey::new(1, 1)), "the margin");
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+        assert_eq!(sheet.view_keys(region, 1, 2).len(), 2, "capped");
+
+        assert!(matches!(
+            sheet.view_chunk(ChunkKey::new(0, 0)),
+            Some(crate::ViewChunk::Data(_))
+        ));
+        assert_eq!(
+            sheet.view_chunk(ChunkKey::new(9, 9)),
+            Some(crate::ViewChunk::Empty)
+        );
     }
 
     // ----- Aggregates ---------------------------------------------------

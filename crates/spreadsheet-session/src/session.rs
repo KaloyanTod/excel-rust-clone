@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use spreadsheet_core::{
     CacheConfig, Cell, CellAvailability, CellChange, CellPosition, CellRegion, CellValue, ChunkKey,
-    DimensionAxis, FlushId, ReclaimStep, RequestId, Selection, SheetError, StructureEdit,
-    VirtualSheet,
+    Coverage, DimensionAxis, FlushId, ReclaimStep, RequestId, Selection, SelectionStats,
+    SheetError, StructureEdit, VirtualSheet,
 };
 use spreadsheet_storage::{
     LoadedBatch, OpenedWorkbook, StorageCommand, StorageError, StorageEvent, StoragePort,
@@ -15,7 +15,6 @@ use spreadsheet_storage::{
 use crate::{
     backoff::Backoff,
     history::{Change, Direction, History, Transaction},
-    stats::{Coverage, SelectionStats},
 };
 
 /// Chunks the reclaimer may clean per [`WorkbookSession::poll`].

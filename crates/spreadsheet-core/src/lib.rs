@@ -12,8 +12,11 @@ mod cell;
 mod chunk;
 mod dimensions;
 mod error;
+mod protocol;
 mod selection;
 mod sheet;
+mod stats;
+mod view;
 mod virtual_sheet;
 
 pub use aggregate::{ChunkTotals, ColumnTotals, NeumaierSum, RangeAggregate, RangeTotals};
@@ -30,8 +33,13 @@ pub use dimensions::{
     AxisDimensions, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, DimensionAxis, SheetDimensions,
 };
 pub use error::SheetError;
+pub use protocol::{
+    CloseState, CommandSeq, EngineCommand, EngineEvent, EngineState, Geometry, ViewChunk,
+};
 pub use selection::Selection;
 pub use sheet::{Sheet, SheetView};
+pub use stats::{Coverage, SelectionStats};
+pub use view::{ViewAvailability, ViewCache};
 pub use virtual_sheet::{
     CacheConfig, CellAvailability, CellChange, ChunkCacheStats, ChunkWriteSnapshot, FlushId,
     LoadPlan, LoadedChunk, MutationOutcome, PrepareRegionStats, ReclaimStep, RequestId,

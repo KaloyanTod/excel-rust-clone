@@ -1,6 +1,6 @@
 //! Selection totals for the status bar.
 
-use spreadsheet_core::{RangeTotals, format_general_number};
+use crate::{RangeTotals, format_general_number};
 
 /// How much of the selection [`SelectionStats::totals`] covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl SelectionStats {
 
 #[cfg(test)]
 mod tests {
-    use spreadsheet_core::RangeTotals;
+    use crate::RangeTotals;
 
     use super::{Coverage, SelectionStats};
 
