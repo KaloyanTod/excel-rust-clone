@@ -14,6 +14,12 @@ use crate::{
     DimensionAxis, Selection, SelectionStats, SheetDimensions,
 };
 
+/// Status text for cells whose chunk could not be read from disk; shown by
+/// the engine when it refuses a command and by the screen when it refuses an
+/// edit.
+pub const UNREADABLE_STATUS: &str =
+    "These cells could not be read from disk and are read-only until the workbook is reopened";
+
 /// Orders document commands. [`EngineEvent::Done`] acknowledges every
 /// command up to a sequence number, whether it was applied or refused.
 pub type CommandSeq = u64;

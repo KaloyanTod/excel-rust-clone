@@ -36,7 +36,8 @@ pub use dimensions::{
 pub use error::SheetError;
 pub use io::{ChunkWriteSnapshot, FlushId, LoadedChunk, RequestId, WorkbookMetadataSnapshot};
 pub use protocol::{
-    CloseState, CommandSeq, EngineCommand, EngineEvent, EngineState, Geometry, ViewChunk,
+    CloseState, CommandSeq, EngineCommand, EngineEvent, EngineState, Geometry, UNREADABLE_STATUS,
+    ViewChunk,
 };
 pub use selection::Selection;
 pub use stats::{Coverage, SelectionStats};

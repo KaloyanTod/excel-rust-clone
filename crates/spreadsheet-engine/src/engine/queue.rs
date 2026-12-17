@@ -1,5 +1,7 @@
 //! Document commands, run in order; a command waiting for chunks holds the rest.
 
+use spreadsheet_core::UNREADABLE_STATUS;
+
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +50,6 @@ pub(super) enum Step {
 /// changed before the engine received it.
 const STALE_GEOMETRY: &str =
     "The rows or columns changed before this command arrived; nothing was done";
-
-const UNREADABLE: &str =
-    "These cells could not be read from disk and are read-only until the workbook is reopened";
 
 impl Engine {
     pub(super) fn enqueue(&mut self, seq: CommandSeq, op: Op) {
@@ -166,7 +165,7 @@ impl Engine {
 
     pub(super) fn readiness(&self, keys: Vec<ChunkKey>) -> Step {
         if self.sheet.first_unreadable(keys.iter().copied()).is_some() {
-            Step::Refuse(Some(UNREADABLE.to_owned()))
+            Step::Refuse(Some(UNREADABLE_STATUS.to_owned()))
         } else if self
             .sheet
             .keys_requiring_load(keys.iter().copied())
@@ -193,7 +192,9 @@ impl Engine {
                 };
                 match self.apply_recorded(vec![change], "edit") {
                     Ok(()) => {}
-                    Err(SheetError::ChunkUnreadable(_)) => self.status = UNREADABLE.to_owned(),
+                    Err(SheetError::ChunkUnreadable(_)) => {
+                        self.status = UNREADABLE_STATUS.to_owned()
+                    }
                     Err(error) => {
                         tracing::error!(%error, ?position, "cell edit failed");
                         self.status = format!("Edit failed: {error}");

@@ -2,7 +2,8 @@
 
 use spreadsheet_core::{
     Cell, CellPosition, CellRegion, CloseState, CommandSeq, DimensionAxis, EngineCommand,
-    EngineEvent, EngineState, Selection, SelectionStats, ViewAvailability, ViewCache,
+    EngineEvent, EngineState, Selection, SelectionStats, UNREADABLE_STATUS, ViewAvailability,
+    ViewCache,
 };
 
 /// Which widget owns an in-progress edit.
@@ -28,9 +29,6 @@ struct PendingEdit {
     target: EditTarget,
     replacement: Option<String>,
 }
-
-const UNREADABLE: &str =
-    "These cells could not be read from disk and are read-only until the workbook is reopened";
 
 /// The screen's side of an open workbook.
 ///
@@ -352,7 +350,7 @@ impl WorkbookSession {
                 });
                 self.status = "Loading cells...".to_owned();
             }
-            ViewAvailability::Unreadable => self.status = UNREADABLE.to_owned(),
+            ViewAvailability::Unreadable => self.status = UNREADABLE_STATUS.to_owned(),
         }
     }
 
@@ -368,7 +366,7 @@ impl WorkbookSession {
             ViewAvailability::Loading | ViewAvailability::Opening => {}
             ViewAvailability::Unreadable => {
                 self.pending_edit = None;
-                self.status = UNREADABLE.to_owned();
+                self.status = UNREADABLE_STATUS.to_owned();
             }
             ViewAvailability::Ready(_) => {
                 let pending = self.pending_edit.take().expect("checked above");
