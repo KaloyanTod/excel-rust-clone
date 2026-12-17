@@ -15,16 +15,20 @@ Three threads share the work:
 The screen never waits for the other two. It sends commands to the engine and paints from its own
 copy of what is visible; the engine answers with events and wakes the screen.
 
-- `spreadsheet-core` owns cells, sparse dimensions, chunk addressing, cache policy, streaming
-  plans, dirty state, selection, atomic multi-cell change batches, the row and column maps
-  (visible index ↔ permanent ID), the data bounds index, chunk totals, the messages between screen
-  and engine (`EngineCommand`, `EngineEvent`) and `ViewCache`, the screen's copy of what it shows.
-  It has no UI or graphics dependencies.
-- `spreadsheet-storage` owns codecs and the worker-thread redb backend.
-- `spreadsheet-engine` owns the open workbook: the paged sheet, a queue of document commands, undo
-  history, debounced writeback with retry backoff, load-failure quarantine, the reclaimer, the
-  close protocol and selection totals. `Engine` is a plain state machine that tests drive directly;
-  `spawn_engine` runs it on its own thread.
+- `spreadsheet-core` is the shared vocabulary: cells and value typing, chunk addressing, the row
+  and column maps (visible index ↔ permanent ID), sizes, selection, chunk totals, the messages
+  between screen and engine (`EngineCommand`, `EngineEvent`) and between the paged sheet and
+  storage (`core::io`), and `ViewCache`, the screen's copy of what it shows. It has no UI,
+  graphics, storage or threading code.
+- `spreadsheet-paging` holds `VirtualSheet`, the paged sheet: the decoded chunk cache and its
+  pins, load and write plans, dirty generations, the bounds index, inserts and deletes with
+  reclamation, and rectangle aggregates. It plans I/O but performs none.
+- `spreadsheet-storage` owns codecs (`codec/{metadata,chunk,index}.rs`) and the worker-thread redb
+  backend.
+- `spreadsheet-engine` owns the open workbook: it drives the paged sheet and storage, runs a queue
+  of document commands, keeps undo history, debounces writeback with retry backoff, runs the
+  reclaimer and the close protocol, and keeps selection totals current. `Engine` is a plain state
+  machine that tests drive directly; `spawn_engine` runs it on its own thread.
 - `spreadsheet-session` is the screen's side: selection, the editor, and the `ViewCache`. It
   depends on neither storage nor the engine.
 - `spreadsheet-renderer` owns the logical viewport, zoom, hit testing, and painting the visible
@@ -33,8 +37,9 @@ copy of what is visible; the engine answers with events and wakes the screen.
   commands to the engine thread, applies the engine's events, and paints through the renderer.
 
 ```text
+spreadsheet-paging    -> spreadsheet-core
 spreadsheet-storage   -> spreadsheet-core
-spreadsheet-engine    -> spreadsheet-storage, spreadsheet-core
+spreadsheet-engine    -> spreadsheet-paging, spreadsheet-storage, spreadsheet-core
 spreadsheet-session   -> spreadsheet-core
 spreadsheet-renderer  -> spreadsheet-core
 desktop-app           -> all of the above

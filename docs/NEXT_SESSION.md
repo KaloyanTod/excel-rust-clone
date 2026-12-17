@@ -26,24 +26,28 @@ the [README](../README.md). Together they replace the conversation that produced
 
 Branch `claude/cool-gates-82jgds`, pushed. Latest commits:
 
+- restructure: dead code removed (`8967713`); the paged sheet moved out of core into
+  `spreadsheet-paging` (`e2eacaa`); engine, codec and desktop app split into modules by concern
+  (`fa688e4`, `8bc4151`, `9a88d61`, `d9c3fdc`); docs.
 - stage 3: protocol and view cache (`98d1686`); the engine thread and the client session
-  (`4919998`); docs.
+  (`4919998`).
 - stage 2: typed values, chunk totals and aggregates, columnar chunks (`ea263d6`); totals in the
   chunk index (`dea771b`); selection totals in the status bar (`d8dcb05`).
 - `04a59d0` stage 1: permanent row/column IDs, data bounds, Excel-style insert/delete.
 
-206 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean.
+205 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean.
 
 ### Crates
 
 | Crate | Owns |
 |---|---|
-| `spreadsheet-core` | Cells and value typing, chunks, `VirtualSheet` (cache, dirty state, load/write plans, aggregates), `AxisMap`, `Selection`, chunk summaries and totals, the screen/engine protocol, `ViewCache`. No UI or GPU code. |
-| `spreadsheet-storage` | Codecs (metadata schema 2, chunk schema 2 with schema 1 decode, chunk index entries v2 with v1 decode), redb backend on a worker thread, in-memory backend for tests. |
-| `spreadsheet-engine` | `Engine`: the open workbook, command queue, undo, writeback and backoff, close protocol, reclaimer, view sync, selection totals. `spawn_engine` runs it on a thread. |
+| `spreadsheet-core` | Shared vocabulary: cells and value typing, chunks, `AxisMap`, sizes, `Selection`, chunk summaries and totals, the screen/engine protocol, `core::io` (paged sheet ↔ storage messages), `ViewCache` and `SheetView`. No UI, storage or threads. |
+| `spreadsheet-paging` | `VirtualSheet` in `sheet/{mod,open,cache,edit,loading,writeback,structure,aggregate,view}.rs`, `ChunkDirectory`, plan and stats types. Tests in `sheet/tests/`, grouped the same way. |
+| `spreadsheet-storage` | Codecs in `codec/{metadata,chunk,index}.rs` (metadata schema 2, chunk schema 2 with schema 1 decode, chunk index entries v2 with v1 decode), redb backend on a worker thread, in-memory backend for tests. |
+| `spreadsheet-engine` | `Engine` in `engine/{mod,view,stats,persistence,queue,undo}.rs`: the open workbook, command queue, undo, writeback and backoff, close protocol, reclaimer, view sync, selection totals. `spawn_engine` runs it on a thread. `tests/persistence.rs` drives the paged sheet against real storage. |
 | `spreadsheet-session` | `WorkbookSession`: selection, editor, `ViewCache`, outgoing commands. Depends only on core. |
 | `spreadsheet-renderer` | Viewport, zoom, hit testing, painting the grid with egui shapes. |
-| `desktop-app` | Thin eframe shell: input → session; session commands → engine thread; engine events → session; painting via renderer. |
+| `desktop-app` | Thin eframe shell in `app/{mod,startup,keys,grid,scrollbar,chrome}.rs`: input → session; session commands → engine thread; engine events → session; painting via renderer. |
 
 ### Key types
 
@@ -73,8 +77,9 @@ Stage 3:
   `CloseState`, `CommandSeq`. `core/src/view.rs`: `ViewCache` and `ViewAvailability`.
 - `VirtualSheet::{cell_id, position_of, set_size, geometry, view_keys, view_chunk}` serve the
   engine's view sync.
-- `engine/src/engine.rs`: `Engine`, `EngineConfig`, the `Queued`/`Op`/`Step` queue, `sync_view`,
-  `refresh_selection_stats`, `finish_batch` (emits status, state and totals when they change).
+- `engine/src/engine/`: `Engine` and `EngineConfig` (`mod.rs`, with `finish_batch`, which emits
+  status, state and totals when they change), the `Queued`/`Op`/`Step` queue (`queue.rs`),
+  `sync_view` (`view.rs`), `refresh_selection_stats` (`stats.rs`).
 - `engine/src/thread.rs`: `spawn_engine`, `EngineHandle` (dropping it sends `Close` and does not
   join), `StorageEvents`, `StorageStart`.
 - `session/src/tests.rs`: `Harness` runs session and engine in lockstep (`pump`) and checks the
@@ -97,8 +102,9 @@ them:
 
 Suggested order, one commit each:
 
-1. Parser and evaluator over an in-memory cell lookup (no storage), with Excel's error and type
-   rules; property tests that parse → print → parse is stable.
+1. Parser and evaluator in a new crate `spreadsheet-formula` that depends only on core and reads
+   cells through a lookup trait, so the language is tested without a sheet or storage; Excel's
+   error and type rules; property tests that parse → print → parse is stable.
 2. Order labels in `AxisMap`, with a randomized test against a model list of IDs under random
    inserts and deletes, including exhausted gaps.
 3. Formulas in `Cell`, chunk schema 3, the formula bar showing formula text.
@@ -136,6 +142,22 @@ whole-row and whole-column selection from the headers.
   change, README and design document updated, a commit, a push.
 - Run the unslop skill (technical-documentation mode, editing only the passages it flags) on new
   documentation if the skill is available.
+
+### Where code goes
+
+The restructure set these rules; keep them so files stay small and crates stay decoupled.
+
+- A type used by more than one crate goes in `spreadsheet-core`; a type only one crate uses
+  stays in that crate. Core never gains storage, threading or UI code.
+- A crate depends on the fewest crates it can. The session and renderer depend only on core; the
+  paging crate plans I/O and depends only on core; only the engine and the app see storage.
+- A large type's methods are split into child modules by concern (`impl` blocks in
+  `sheet/edit.rs`, `engine/queue.rs`, `app/grid.rs`...). The struct and its private types stay in
+  `mod.rs`; children start with `use super::*;` and mark helpers their siblings call
+  `pub(super)`. A private type only one child uses lives in that child.
+- Tests sit beside the behaviour they cover: inline `mod tests` for one file, a `tests/`
+  directory mirroring the modules when a type's tests outgrow one file.
+- Over about 500 production lines, a file is due for a split.
 
 ### Validation (all must pass before a commit)
 

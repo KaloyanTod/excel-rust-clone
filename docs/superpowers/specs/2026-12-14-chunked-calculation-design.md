@@ -255,6 +255,8 @@ Goal: formulas, as in Excel, that stay correct when the cells they read are not 
 - `Cell` gains `formula: Option<Arc<Formula>>`; `value` holds the last result. Committing text that
   starts with `=` parses it; as in Excel, a formula that does not parse is refused with a message
   and the editor stays open.
+- The parser and evaluator live in a new crate, `spreadsheet-formula`, that depends only on core
+  and reads cells through a lookup trait; the engine wires it to the paged sheet.
 - First language subset: numbers, strings, booleans, error literals; references (`A1`, `$A$1`),
   ranges (`A1:B9`, `A:A`, `1:1`); operators `+ - * / ^ & = <> < > <= >=`, unary minus and `%`;
   functions `SUM AVERAGE COUNT COUNTA MIN MAX IF IFERROR AND OR NOT ROUND ABS LEN CONCAT`. Errors
