@@ -2776,7 +2776,6 @@ dependencies = [
 name = "spreadsheet-core"
 version = "0.1.0"
 dependencies = [
- "lru",
  "thiserror 2.0.19",
 ]
 
@@ -2785,9 +2784,18 @@ name = "spreadsheet-engine"
 version = "0.1.0"
 dependencies = [
  "spreadsheet-core",
+ "spreadsheet-paging",
  "spreadsheet-storage",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "spreadsheet-paging"
+version = "0.1.0"
+dependencies = [
+ "lru",
+ "spreadsheet-core",
 ]
 
 [[package]]
@@ -2805,6 +2813,7 @@ version = "0.1.0"
 dependencies = [
  "spreadsheet-core",
  "spreadsheet-engine",
+ "spreadsheet-paging",
  "spreadsheet-storage",
  "tempfile",
 ]

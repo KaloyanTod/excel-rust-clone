@@ -2,7 +2,8 @@
 
 use std::collections::VecDeque;
 
-use spreadsheet_core::{CellChange, Selection, StructureEdit};
+use spreadsheet_core::Selection;
+use spreadsheet_paging::{CellChange, StructureEdit};
 
 /// What a transaction changed.
 #[derive(Debug, Clone)]

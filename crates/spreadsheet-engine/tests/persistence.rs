@@ -1,9 +1,11 @@
+//! The paged sheet and real storage workers together.
+
 use std::{sync::mpsc, time::Duration};
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellAvailability, CellPosition, CellRegion, CellValue, DimensionAxis,
-    SheetError, SheetView, VirtualSheet,
+    Cell, CellPosition, CellRegion, CellValue, DimensionAxis, SheetError, SheetView,
 };
+use spreadsheet_paging::{CacheConfig, CellAvailability, VirtualSheet};
 use spreadsheet_storage::{
     MemoryStorage, MemoryStorageOptions, StorageCommand, StorageEvent, StoragePort,
     spawn_native_worker_for_path,

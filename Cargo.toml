@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/spreadsheet-core",
+    "crates/spreadsheet-paging",
     "crates/spreadsheet-renderer",
     "crates/spreadsheet-storage",
     "crates/spreadsheet-engine",

@@ -10,6 +10,7 @@ spreadsheet-core = { path = "../spreadsheet-core" }
 
 [dev-dependencies]
 spreadsheet-engine = { path = "../spreadsheet-engine" }
+spreadsheet-paging = { path = "../spreadsheet-paging" }
 spreadsheet-storage = { path = "../spreadsheet-storage" }
 tempfile = "3.23.0"
 

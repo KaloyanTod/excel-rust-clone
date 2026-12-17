@@ -176,11 +176,13 @@ impl SheetDimensions {
         self.columns.size(column)
     }
 
-    pub(crate) fn rows_mut(&mut self) -> &mut AxisDimensions {
+    /// Row heights, for changing them.
+    pub fn rows_mut(&mut self) -> &mut AxisDimensions {
         &mut self.rows
     }
 
-    pub(crate) fn columns_mut(&mut self) -> &mut AxisDimensions {
+    /// Column widths, for changing them.
+    pub fn columns_mut(&mut self) -> &mut AxisDimensions {
         &mut self.columns
     }
 }

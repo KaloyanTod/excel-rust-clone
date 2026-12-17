@@ -7,10 +7,11 @@ use std::{
 };
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellChange, CellId, CellPosition, CellRegion, ChunkKey, CloseState,
-    CommandSeq, Coverage, DimensionAxis, EngineCommand, EngineEvent, EngineState, FlushId,
-    ReclaimStep, RequestId, Selection, SelectionStats, SheetError, StructureEdit, VirtualSheet,
+    Cell, CellId, CellPosition, CellRegion, ChunkKey, CloseState, CommandSeq, Coverage,
+    DimensionAxis, EngineCommand, EngineEvent, EngineState, FlushId, RequestId, Selection,
+    SelectionStats, SheetError,
 };
+use spreadsheet_paging::{CacheConfig, CellChange, ReclaimStep, StructureEdit, VirtualSheet};
 use spreadsheet_storage::{
     LoadedBatch, OpenedWorkbook, StorageCommand, StorageError, StorageEvent, StoragePort,
 };

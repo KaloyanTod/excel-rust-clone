@@ -9,10 +9,11 @@ use std::{
 };
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, ErrorKind,
-    LoadedChunk, LocalCellPosition, SHEET_ROWS, SheetView, ViewAvailability, VirtualSheet,
+    Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, ErrorKind, LoadedChunk,
+    LocalCellPosition, SHEET_ROWS, SheetView, ViewAvailability,
 };
 use spreadsheet_engine::{Engine, EngineConfig};
+use spreadsheet_paging::{CacheConfig, CellAvailability, VirtualSheet};
 use spreadsheet_storage::{
     LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
     StorageEvent, StoragePort, StorageSubmitError, UnreadableChunk, WriteResult,
@@ -81,7 +82,7 @@ impl Harness {
             for column in 0..8 {
                 let position = CellPosition::new(row, column);
                 if let ViewAvailability::Ready(shown) = self.session.sheet().availability(position)
-                    && let spreadsheet_core::CellAvailability::Ready(held) =
+                    && let CellAvailability::Ready(held) =
                         self.engine.sheet().availability(position)
                 {
                     assert_eq!(shown, held, "the screen disagrees at {position:?}");

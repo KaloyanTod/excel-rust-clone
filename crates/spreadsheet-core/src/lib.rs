@@ -1,8 +1,10 @@
-//! Rendering-independent spreadsheet data structures.
+//! The spreadsheet's shared vocabulary.
 //!
-//! The crate deliberately contains no windowing or graphics dependencies. A
-//! renderer can consume a sheet through [`SheetView`] without depending on its
-//! concrete storage.
+//! Cells, chunks, row and column maps, sizes, selection and totals; the
+//! messages between the screen and the engine ([`EngineCommand`],
+//! [`EngineEvent`]) and between the paged sheet and storage ([`io`]); and the
+//! screen's [`ViewCache`]. The crate has no windowing, graphics, storage or
+//! threading code, so every other crate can depend on it.
 
 #![forbid(unsafe_code)]
 
@@ -12,34 +14,30 @@ mod cell;
 mod chunk;
 mod dimensions;
 mod error;
+pub mod io;
 mod protocol;
 mod selection;
 mod stats;
 mod view;
-mod virtual_sheet;
 
-pub use aggregate::{ChunkTotals, ColumnTotals, NeumaierSum, RangeAggregate, RangeTotals};
+pub use aggregate::{ChunkTotals, ColumnTotals, NeumaierSum, RangeTotals};
 pub use axis::{AxisLayout, AxisMap, AxisRun, IdRange, Segment};
 pub use cell::{
     Cell, CellId, CellPosition, CellValue, ErrorKind, SHEET_COLUMNS, SHEET_ROWS,
     format_general_number,
 };
 pub use chunk::{
-    CellRegion, ChunkDirectory, ChunkKey, ChunkShape, ChunkSummary, DEFAULT_CHUNK_COLUMNS,
-    DEFAULT_CHUNK_ROWS, DecodedChunk, LocalCellPosition,
+    CellRegion, ChunkKey, ChunkShape, ChunkSummary, DEFAULT_CHUNK_COLUMNS, DEFAULT_CHUNK_ROWS,
+    DecodedChunk, LocalCellPosition,
 };
 pub use dimensions::{
     AxisDimensions, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, DimensionAxis, SheetDimensions,
 };
 pub use error::SheetError;
+pub use io::{ChunkWriteSnapshot, FlushId, LoadedChunk, RequestId, WorkbookMetadataSnapshot};
 pub use protocol::{
     CloseState, CommandSeq, EngineCommand, EngineEvent, EngineState, Geometry, ViewChunk,
 };
 pub use selection::Selection;
 pub use stats::{Coverage, SelectionStats};
 pub use view::{SheetView, ViewAvailability, ViewCache};
-pub use virtual_sheet::{
-    CacheConfig, CellAvailability, CellChange, ChunkCacheStats, ChunkWriteSnapshot, FlushId,
-    LoadPlan, LoadedChunk, MutationOutcome, PrepareRegionStats, ReclaimStep, RequestId,
-    StructureEdit, VirtualSheet, WorkbookMetadataSnapshot, WritebackPlan,
-};
