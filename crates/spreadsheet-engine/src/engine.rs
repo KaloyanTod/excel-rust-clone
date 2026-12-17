@@ -7,10 +7,9 @@ use std::{
 };
 
 use spreadsheet_core::{
-    CacheConfig, Cell, CellChange, CellId, CellPosition, CellRegion, CellValue, ChunkKey,
-    CloseState, CommandSeq, Coverage, DimensionAxis, EngineCommand, EngineEvent, EngineState,
-    FlushId, ReclaimStep, RequestId, Selection, SelectionStats, SheetError, StructureEdit,
-    VirtualSheet,
+    CacheConfig, Cell, CellChange, CellId, CellPosition, CellRegion, ChunkKey, CloseState,
+    CommandSeq, Coverage, DimensionAxis, EngineCommand, EngineEvent, EngineState, FlushId,
+    ReclaimStep, RequestId, Selection, SelectionStats, SheetError, StructureEdit, VirtualSheet,
 };
 use spreadsheet_storage::{
     LoadedBatch, OpenedWorkbook, StorageCommand, StorageError, StorageEvent, StoragePort,
@@ -1297,9 +1296,8 @@ impl Engine {
 }
 
 fn input_change(position: CellPosition, input: &str) -> CellChange {
-    if input.is_empty() {
-        CellChange::clear(position)
-    } else {
-        CellChange::set(position, Cell::new(CellValue::parse_editor_input(input)))
+    CellChange {
+        position,
+        cell: Cell::from_input(input),
     }
 }

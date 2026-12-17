@@ -35,10 +35,10 @@ use std::{
 use lru::LruCache;
 
 use crate::{
-    AxisLayout, AxisMap, Cell, CellId, CellPosition, CellRegion, CellValue, ChunkDirectory,
-    ChunkKey, ChunkShape, ChunkSummary, ChunkTotals, DecodedChunk, DimensionAxis, IdRange,
-    LocalCellPosition, RangeAggregate, SHEET_COLUMNS, SHEET_ROWS, SheetDimensions, SheetError,
-    SheetView, aggregate::RangeAccumulator,
+    AxisLayout, AxisMap, Cell, CellId, CellPosition, CellRegion, ChunkDirectory, ChunkKey,
+    ChunkShape, ChunkSummary, ChunkTotals, DecodedChunk, DimensionAxis, IdRange, LocalCellPosition,
+    RangeAggregate, SHEET_COLUMNS, SHEET_ROWS, SheetDimensions, SheetError, SheetView,
+    aggregate::RangeAccumulator,
 };
 
 /// Correlates a model plan with one storage completion.
@@ -787,25 +787,10 @@ impl VirtualSheet {
         position: CellPosition,
         input: &str,
     ) -> Result<MutationOutcome, SheetError> {
-        if input.is_empty() {
-            self.clear_cell(position)
-        } else {
-            self.set_cell(position, Cell::new(CellValue::parse_editor_input(input)))
+        match Cell::from_input(input) {
+            Some(cell) => self.set_cell(position, cell),
+            None => self.clear_cell(position),
         }
-    }
-
-    /// Returns the allocated, non-resident, readable chunks that must load
-    /// before the given positions can be mutated. Sorted and deduplicated.
-    #[must_use]
-    pub fn chunks_requiring_load(
-        &self,
-        positions: impl IntoIterator<Item = CellPosition>,
-    ) -> Vec<ChunkKey> {
-        self.keys_requiring_load(
-            positions
-                .into_iter()
-                .filter_map(|position| self.chunk_key_of(position)),
-        )
     }
 
     /// Filters `keys` to the allocated, non-resident, readable chunks.
@@ -943,15 +928,6 @@ impl VirtualSheet {
         self.dimensions_changed(changed)
     }
 
-    pub fn set_default_row_height(&mut self, size: f32) -> Result<bool, SheetError> {
-        self.ensure_open()?;
-        let changed = self
-            .dimensions
-            .rows_mut()
-            .set_default(DimensionAxis::Row, size)?;
-        self.dimensions_changed(changed)
-    }
-
     pub fn set_column_width(&mut self, column: u64, size: f32) -> Result<bool, SheetError> {
         self.ensure_open()?;
         let id = self
@@ -962,15 +938,6 @@ impl VirtualSheet {
             .dimensions
             .columns_mut()
             .set(DimensionAxis::Column, id, size)?;
-        self.dimensions_changed(changed)
-    }
-
-    pub fn set_default_column_width(&mut self, size: f32) -> Result<bool, SheetError> {
-        self.ensure_open()?;
-        let changed = self
-            .dimensions
-            .columns_mut()
-            .set_default(DimensionAxis::Column, size)?;
         self.dimensions_changed(changed)
     }
 
@@ -2673,7 +2640,11 @@ mod tests {
         ];
 
         assert_eq!(
-            sheet.chunks_requiring_load(changes.iter().map(|change| change.position)),
+            sheet.keys_requiring_load(
+                changes
+                    .iter()
+                    .filter_map(|change| sheet.chunk_key_of(change.position))
+            ),
             vec![loading_key]
         );
         assert!(matches!(
@@ -3016,6 +2987,38 @@ mod tests {
             }],
         );
         assert_eq!(reopened.cell(at(14, 0)), Some(&text("b")));
+    }
+
+    #[test]
+    fn a_fully_resident_sheet_stays_sparse_across_distant_chunks() {
+        let mut sheet = VirtualSheet::new(config(usize::MAX));
+        let a1 = CellPosition::new(0, 0);
+        let distant = CellPosition::new(5_000_000, 0);
+        sheet.commit_input(a1, "A1").expect("edit");
+        sheet.commit_input(distant, "5000000").expect("edit");
+        assert_eq!(sheet.populated_cell_count(), 2);
+        assert_eq!(sheet.directory().len(), 2);
+        assert!(sheet.cell(CellPosition::new(2_500_000, 0)).is_none());
+        sheet.commit_input(a1, "").expect("clear");
+        // An emptied chunk leaves the directory once its deletion is written.
+        write_all(&mut sheet);
+        assert_eq!(sheet.populated_cell_count(), 1);
+        assert_eq!(sheet.directory().len(), 1);
+        assert_eq!(sheet.cache_stats().resident_chunks, 1);
+    }
+
+    #[test]
+    fn sizes_reach_the_sheet_edge_and_are_validated() {
+        let mut sheet = VirtualSheet::new(config(1024 * 1024));
+        let last_column = crate::SHEET_COLUMNS - 1;
+        sheet.set_row_height(5_000_000, 33.0).expect("valid height");
+        sheet
+            .set_column_width(last_column, 144.0)
+            .expect("valid width");
+        assert_eq!(sheet.row_height(5_000_000), 33.0);
+        assert_eq!(sheet.column_width(last_column), 144.0);
+        assert!(sheet.set_column_width(last_column + 1, 144.0).is_err());
+        assert!(sheet.set_row_height(1, f32::NAN).is_err());
     }
 
     // ----- Screen helpers -----------------------------------------------

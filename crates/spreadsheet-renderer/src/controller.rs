@@ -249,13 +249,32 @@ fn finite_non_negative(value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use spreadsheet_core::{CellPosition, Sheet};
+    use spreadsheet_core::{
+        Cell, CellPosition, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, SheetView,
+    };
 
     use super::RendererController;
 
+    /// An empty sheet with default sizes.
+    struct Blank;
+
+    impl SheetView for Blank {
+        fn cell(&self, _position: CellPosition) -> Option<&Cell> {
+            None
+        }
+
+        fn row_height(&self, _row: u64) -> f32 {
+            DEFAULT_ROW_HEIGHT
+        }
+
+        fn column_width(&self, _column: u64) -> f32 {
+            DEFAULT_COLUMN_WIDTH
+        }
+    }
+
     #[test]
     fn controller_prepares_only_a_bounded_visible_region() {
-        let sheet = Sheet::new();
+        let sheet = Blank;
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 800.0, 600.0, 1.0);
         let metrics = controller.prepare_frame(&sheet);
@@ -265,7 +284,7 @@ mod tests {
 
     #[test]
     fn zoom_is_clamped_and_keeps_the_anchor_visible() {
-        let sheet = Sheet::new();
+        let sheet = Blank;
         let anchor = CellPosition::new(100, 100);
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 640.0, 480.0, 1.0);
@@ -276,7 +295,7 @@ mod tests {
 
     #[test]
     fn zero_sized_viewport_has_an_empty_layout() {
-        let sheet = Sheet::new();
+        let sheet = Blank;
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 0.0, 0.0, 2.0);
         let metrics = controller.prepare_frame(&sheet);
@@ -285,7 +304,7 @@ mod tests {
 
     #[test]
     fn dpi_changes_do_not_change_logical_visible_region() {
-        let sheet = Sheet::new();
+        let sheet = Blank;
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 800.0, 600.0, 1.0);
         let first = controller.metrics().region;
@@ -295,7 +314,7 @@ mod tests {
 
     #[test]
     fn scroll_start_state_tracks_panning_and_a1_clamping() {
-        let sheet = Sheet::new();
+        let sheet = Blank;
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 800.0, 600.0, 1.0);
         assert!(controller.is_at_horizontal_start());
@@ -312,7 +331,7 @@ mod tests {
 
     #[test]
     fn zoom_keeps_the_visible_anchor_in_place() {
-        let sheet = Sheet::new();
+        let sheet = Blank;
         let anchor = CellPosition::new(3, 2);
         let mut controller = RendererController::new(&sheet);
         controller.resize(&sheet, 800.0, 600.0, 1.0);

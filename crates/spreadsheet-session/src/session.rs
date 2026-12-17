@@ -1,9 +1,8 @@
 //! [`WorkbookSession`]: the screen's side of the workbook.
 
 use spreadsheet_core::{
-    Cell, CellPosition, CellRegion, CellValue, CloseState, CommandSeq, DimensionAxis,
-    EngineCommand, EngineEvent, EngineState, Selection, SelectionStats, ViewAvailability,
-    ViewCache,
+    Cell, CellPosition, CellRegion, CloseState, CommandSeq, DimensionAxis, EngineCommand,
+    EngineEvent, EngineState, Selection, SelectionStats, ViewAvailability, ViewCache,
 };
 
 /// Which widget owns an in-progress edit.
@@ -388,7 +387,7 @@ impl WorkbookSession {
         };
         let text = std::mem::take(&mut self.edit_buffer);
         if let Some(id) = self.view.cell_id(editing.position) {
-            let value = (!text.is_empty()).then(|| Cell::new(CellValue::parse_editor_input(&text)));
+            let value = Cell::from_input(&text);
             let seq = self.next_seq();
             self.view.edit(seq, id, value.clone());
             self.commands.push(EngineCommand::Edit {

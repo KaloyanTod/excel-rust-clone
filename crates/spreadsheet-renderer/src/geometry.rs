@@ -29,14 +29,6 @@ const AXIS_WALK_LIMIT: usize = 4_096;
 const LAYOUT_CELL_LIMIT: usize = 65_536;
 const MAX_LEADING_OVERSCAN: u32 = 4_096;
 
-/// The default layout used by the convenience geometry functions.
-pub const DEFAULT_GRID_LAYOUT: GridLayout = GridLayout {
-    row_header_width: ROW_HEADER_WIDTH,
-    column_header_height: COLUMN_HEADER_HEIGHT,
-    overscan_rows: OVERSCAN_CELLS,
-    overscan_columns: OVERSCAN_CELLS,
-};
-
 /// A viewport origin anchored inside one logical cell.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ViewportOrigin {
@@ -71,50 +63,6 @@ impl Default for Viewport {
             height: 0.0,
             scale_factor: 1.0,
         }
-    }
-}
-
-/// Header sizes and overscan used when preparing a visible layout.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GridLayout {
-    /// Width reserved for row headers.
-    pub row_header_width: f32,
-    /// Height reserved for column headers.
-    pub column_header_height: f32,
-    /// Number of rows generated before and after the visible rows.
-    pub overscan_rows: u32,
-    /// Number of columns generated before and after the visible columns.
-    pub overscan_columns: u32,
-}
-
-impl GridLayout {
-    /// Creates a layout with supplied header sizes and symmetric overscan.
-    #[must_use]
-    pub const fn new(
-        row_header_width: f32,
-        column_header_height: f32,
-        overscan_cells: u32,
-    ) -> Self {
-        Self {
-            row_header_width,
-            column_header_height,
-            overscan_rows: overscan_cells,
-            overscan_columns: overscan_cells,
-        }
-    }
-
-    fn usable_row_header_width(self) -> f32 {
-        finite_non_negative(self.row_header_width)
-    }
-
-    fn usable_column_header_height(self) -> f32 {
-        finite_non_negative(self.column_header_height)
-    }
-}
-
-impl Default for GridLayout {
-    fn default() -> Self {
-        DEFAULT_GRID_LAYOUT
     }
 }
 
@@ -280,53 +228,30 @@ impl Axis {
 /// Returns the rectangle in which cells can be drawn.
 #[must_use]
 pub fn grid_body_rect(viewport: &Viewport) -> Rect {
-    grid_body_rect_with_grid_layout(viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns the cell drawing rectangle for a particular grid layout.
-#[must_use]
-pub fn grid_body_rect_with_grid_layout(viewport: &Viewport, layout: GridLayout) -> Rect {
-    let row_header_width = layout.usable_row_header_width();
-    let column_header_height = layout.usable_column_header_height();
     Rect {
-        x: row_header_width,
-        y: column_header_height,
-        width: finite_non_negative(viewport.width - row_header_width),
-        height: finite_non_negative(viewport.height - column_header_height),
+        x: ROW_HEADER_WIDTH,
+        y: COLUMN_HEADER_HEIGHT,
+        width: finite_non_negative(viewport.width - ROW_HEADER_WIDTH),
+        height: finite_non_negative(viewport.height - COLUMN_HEADER_HEIGHT),
     }
 }
 
 /// Returns the rectangle occupied by the top-left header corner.
 #[must_use]
 pub fn corner_header_rect() -> Rect {
-    corner_header_rect_with_grid_layout(DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns the top-left header corner for a particular grid layout.
-#[must_use]
-pub fn corner_header_rect_with_grid_layout(layout: GridLayout) -> Rect {
     Rect {
         x: 0.0,
         y: 0.0,
-        width: layout.usable_row_header_width(),
-        height: layout.usable_column_header_height(),
+        width: ROW_HEADER_WIDTH,
+        height: COLUMN_HEADER_HEIGHT,
     }
 }
 
-/// Prepares the visible axes using the default header sizes and one-cell overscan.
+/// Prepares the visible rows and columns, with [`OVERSCAN_CELLS`] extra on
+/// each side.
 #[must_use]
 pub fn visible_layout(sheet: &dyn SheetView, viewport: &Viewport) -> VisibleLayout {
-    visible_layout_with_grid_layout(sheet, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Prepares visible axes for a particular header and overscan configuration.
-#[must_use]
-pub fn visible_layout_with_grid_layout(
-    sheet: &dyn SheetView,
-    viewport: &Viewport,
-    grid_layout: GridLayout,
-) -> VisibleLayout {
-    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
+    let body = grid_body_rect(viewport);
     let (column, x_inside_column) = normalized_axis_copy(
         sheet,
         Axis::Column,
@@ -347,7 +272,7 @@ pub fn visible_layout_with_grid_layout(
         x_inside_column,
         body.x,
         body.width,
-        grid_layout.overscan_columns,
+        OVERSCAN_CELLS,
     );
     let rows = visible_axis_layout(
         sheet,
@@ -356,7 +281,7 @@ pub fn visible_layout_with_grid_layout(
         y_inside_row,
         body.y,
         body.height,
-        grid_layout.overscan_rows,
+        OVERSCAN_CELLS,
     );
 
     let (start_row, end_row) = region_axis(&rows, row);
@@ -373,12 +298,6 @@ pub fn visible_layout_with_grid_layout(
     }
 }
 
-/// Returns a prepared cell rectangle without recalculating sheet geometry.
-#[must_use]
-pub fn cell_to_screen_rect(layout: &VisibleLayout, position: CellPosition) -> Option<Rect> {
-    layout.cell_rect(position)
-}
-
 /// Returns the visible portion of a prepared cell, suitable for IME placement.
 #[must_use]
 pub fn visible_cell_rect(
@@ -391,56 +310,6 @@ pub fn visible_cell_rect(
         .intersection(grid_body_rect(viewport))
 }
 
-/// Returns the rectangle for a prepared row header.
-#[must_use]
-pub fn row_header_rect(layout: &VisibleLayout, row: u64, viewport: &Viewport) -> Option<Rect> {
-    row_header_rect_with_grid_layout(layout, row, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns a prepared row header rectangle for a particular grid layout.
-#[must_use]
-pub fn row_header_rect_with_grid_layout(
-    layout: &VisibleLayout,
-    row: u64,
-    _viewport: &Viewport,
-    grid_layout: GridLayout,
-) -> Option<Rect> {
-    let row = layout.row(row)?;
-    Some(Rect {
-        x: 0.0,
-        y: row.screen_start,
-        width: grid_layout.usable_row_header_width(),
-        height: row.size,
-    })
-}
-
-/// Returns the rectangle for a prepared column header.
-#[must_use]
-pub fn column_header_rect(
-    layout: &VisibleLayout,
-    column: u64,
-    viewport: &Viewport,
-) -> Option<Rect> {
-    column_header_rect_with_grid_layout(layout, column, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Returns a prepared column header rectangle for a particular grid layout.
-#[must_use]
-pub fn column_header_rect_with_grid_layout(
-    layout: &VisibleLayout,
-    column: u64,
-    _viewport: &Viewport,
-    grid_layout: GridLayout,
-) -> Option<Rect> {
-    let column = layout.column(column)?;
-    Some(Rect {
-        x: column.screen_start,
-        y: 0.0,
-        width: column.size,
-        height: grid_layout.usable_column_header_height(),
-    })
-}
-
 /// Converts a logical mouse position to a cell from a prepared layout.
 #[must_use]
 pub fn hit_test_cell(
@@ -449,19 +318,7 @@ pub fn hit_test_cell(
     mouse_y: f32,
     viewport: &Viewport,
 ) -> Option<CellPosition> {
-    hit_test_cell_with_grid_layout(layout, mouse_x, mouse_y, viewport, DEFAULT_GRID_LAYOUT)
-}
-
-/// Converts a logical mouse position to a cell for a particular grid layout.
-#[must_use]
-pub fn hit_test_cell_with_grid_layout(
-    layout: &VisibleLayout,
-    mouse_x: f32,
-    mouse_y: f32,
-    viewport: &Viewport,
-    grid_layout: GridLayout,
-) -> Option<CellPosition> {
-    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
+    let body = grid_body_rect(viewport);
     if !body.contains(mouse_x, mouse_y) {
         return None;
     }
@@ -476,7 +333,7 @@ pub fn hit_test_cell_with_grid_layout(
     })
 }
 
-/// Finds a resize handle near a separator in a prepared layout.
+/// Finds a resize handle within [`RESIZE_HIT_TOLERANCE`] of a separator.
 #[must_use]
 pub fn hit_test_resize_handle(
     layout: &VisibleLayout,
@@ -484,28 +341,8 @@ pub fn hit_test_resize_handle(
     mouse_y: f32,
     viewport: &Viewport,
 ) -> Option<ResizeHandle> {
-    hit_test_resize_handle_with_grid_layout(
-        layout,
-        mouse_x,
-        mouse_y,
-        viewport,
-        DEFAULT_GRID_LAYOUT,
-        RESIZE_HIT_TOLERANCE,
-    )
-}
-
-/// Finds a resize handle for a particular grid layout and hit tolerance.
-#[must_use]
-pub fn hit_test_resize_handle_with_grid_layout(
-    layout: &VisibleLayout,
-    mouse_x: f32,
-    mouse_y: f32,
-    viewport: &Viewport,
-    grid_layout: GridLayout,
-    tolerance: f32,
-) -> Option<ResizeHandle> {
-    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
-    let tolerance = finite_non_negative(tolerance);
+    let body = grid_body_rect(viewport);
+    let tolerance = RESIZE_HIT_TOLERANCE;
     let column_header = Rect {
         x: body.x,
         y: 0.0,
@@ -587,21 +424,10 @@ pub fn ensure_cell_visible(
     layout: &VisibleLayout,
     position: CellPosition,
 ) -> bool {
-    ensure_cell_visible_with_grid_layout(sheet, viewport, layout, position, DEFAULT_GRID_LAYOUT)
-}
-
-/// Adjusts a viewport for a cell using a particular grid layout.
-pub fn ensure_cell_visible_with_grid_layout(
-    sheet: &dyn SheetView,
-    viewport: &mut Viewport,
-    layout: &VisibleLayout,
-    position: CellPosition,
-    grid_layout: GridLayout,
-) -> bool {
     if !position.is_valid() {
         return false;
     }
-    let body = grid_body_rect_with_grid_layout(viewport, grid_layout);
+    let body = grid_body_rect(viewport);
     let before = viewport.origin;
     ensure_axis_visible(
         sheet,
@@ -1146,13 +972,13 @@ mod tests {
         );
         let layout = visible_layout(&sheet, &view);
         let position = CellPosition::new(50, 60);
-        let cell = cell_to_screen_rect(&layout, position).unwrap();
-        let row = row_header_rect(&layout, position.row, &view).unwrap();
-        let column = column_header_rect(&layout, position.column, &view).unwrap();
+        let cell = layout.cell_rect(position).unwrap();
+        let row = layout.row(position.row).unwrap();
+        let column = layout.column(position.column).unwrap();
         let ime = visible_cell_rect(&layout, position, &view).unwrap();
 
-        assert_eq!((cell.y, cell.height), (row.y, row.height));
-        assert_eq!((cell.x, cell.width), (column.x, column.width));
+        assert_eq!((cell.y, cell.height), (row.screen_start, row.size));
+        assert_eq!((cell.x, cell.width), (column.screen_start, column.size));
         assert_eq!(ime, cell.intersection(grid_body_rect(&view)).unwrap());
     }
 

@@ -9,25 +9,19 @@ pub const SHEET_ROWS: u64 = 1 << 62;
 /// Number of visible columns on a sheet.
 pub const SHEET_COLUMNS: u64 = 1 << 62;
 
-/// A zero-based logical spreadsheet row.
-pub type RowIndex = u64;
-
-/// A zero-based logical spreadsheet column.
-pub type ColumnIndex = u64;
-
 /// A zero-based location in a spreadsheet.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CellPosition {
     /// The zero-based row index.
-    pub row: RowIndex,
+    pub row: u64,
     /// The zero-based column index.
-    pub column: ColumnIndex,
+    pub column: u64,
 }
 
 impl CellPosition {
     /// Creates a cell position from zero-based row and column indices.
     #[must_use]
-    pub const fn new(row: RowIndex, column: ColumnIndex) -> Self {
+    pub const fn new(row: u64, column: u64) -> Self {
         Self { row, column }
     }
 
@@ -293,6 +287,12 @@ impl Cell {
     #[must_use]
     pub const fn new(value: CellValue) -> Self {
         Self { value }
+    }
+
+    /// Types editor input the way Excel does; empty input clears the cell.
+    #[must_use]
+    pub fn from_input(input: &str) -> Option<Self> {
+        (!input.is_empty()).then(|| Self::new(CellValue::parse_editor_input(input)))
     }
 }
 

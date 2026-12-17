@@ -11,8 +11,22 @@ use std::{collections::HashMap, sync::Arc};
 use crate::{
     AxisMap, Cell, CellId, CellPosition, ChunkKey, ChunkShape, CommandSeq, DEFAULT_COLUMN_WIDTH,
     DEFAULT_ROW_HEIGHT, DecodedChunk, DimensionAxis, Geometry, SHEET_COLUMNS, SHEET_ROWS,
-    SheetDimensions, SheetView, ViewChunk,
+    SheetDimensions, ViewChunk,
 };
+
+/// Cache-only data and dimensions needed by rendering and geometry.
+///
+/// Implementations must never perform storage, codec, or blocking work from
+/// any method in this trait.
+pub trait SheetView {
+    /// Returns a ready populated cell. Missing and loading cells both render
+    /// visually empty; editing code must ask the cache that owns the cell.
+    fn cell(&self, position: CellPosition) -> Option<&Cell>;
+    /// Returns the effective row height.
+    fn row_height(&self, row: u64) -> f32;
+    /// Returns the effective column width.
+    fn column_width(&self, column: u64) -> f32;
+}
 
 /// What the screen knows about one visible cell.
 #[derive(Debug, Clone, Copy, PartialEq)]

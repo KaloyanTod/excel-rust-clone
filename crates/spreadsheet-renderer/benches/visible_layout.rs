@@ -1,9 +1,7 @@
 use std::{hint::black_box, time::Instant};
 
 use spreadsheet_core::{Cell, CellPosition, SheetView};
-use spreadsheet_renderer::geometry::{
-    GridLayout, Viewport, ViewportOrigin, VisibleLayout, visible_layout_with_grid_layout,
-};
+use spreadsheet_renderer::geometry::{Viewport, ViewportOrigin, VisibleLayout, visible_layout};
 
 const LAYOUT_ITERATIONS: u32 = 10_000;
 const FRAME_ITERATIONS: u32 = 2_000;
@@ -42,13 +40,7 @@ fn main() {
         height: 2_160.0,
         scale_factor: 2.0,
     };
-    let grid_layout = GridLayout {
-        row_header_width: 56.0,
-        column_header_height: 24.0,
-        overscan_rows: 2,
-        overscan_columns: 2,
-    };
-    let sample = visible_layout_with_grid_layout(&sheet, &viewport, grid_layout);
+    let sample = visible_layout(&sheet, &viewport);
 
     println!(
         "renderer frame geometry: {} rows x {} columns ({} cells)",
@@ -57,18 +49,10 @@ fn main() {
         sample.rows.len() * sample.columns.len()
     );
     measure("build VisibleLayout", LAYOUT_ITERATIONS, || {
-        visible_layout_with_grid_layout(
-            black_box(&sheet),
-            black_box(&viewport),
-            black_box(grid_layout),
-        )
+        visible_layout(black_box(&sheet), black_box(&viewport))
     });
     measure("prepare cell geometry", FRAME_ITERATIONS, || {
-        let layout = visible_layout_with_grid_layout(
-            black_box(&sheet),
-            black_box(&viewport),
-            black_box(grid_layout),
-        );
+        let layout = visible_layout(black_box(&sheet), black_box(&viewport));
         consume_frame_geometry(&layout)
     });
 }

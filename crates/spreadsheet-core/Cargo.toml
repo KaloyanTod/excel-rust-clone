@@ -9,9 +9,5 @@ rust-version = "1.97"
 lru = "0.18.1"
 thiserror = "2.0.19"
 
-[[bench]]
-name = "arc_cow"
-harness = false
-
 [lints.rust]
 unsafe_code = "forbid"
