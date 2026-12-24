@@ -902,6 +902,28 @@ mod tests {
     }
 
     #[test]
+    fn columns_fill_the_body_wherever_the_viewport_is() {
+        let mut sheet = MockSheet::uniform();
+        for column in (0..400).step_by(7) {
+            let _ = sheet.column_widths.insert(column, 13.5);
+        }
+        for width in [120.0, 1_086.0, 3_840.0] {
+            let mut view = viewport(ViewportOrigin::default(), width, 200.0);
+            for _ in 0..400 {
+                let body = grid_body_rect(&view);
+                let layout = visible_layout(&sheet, &view);
+                assert!(layout.columns[0].screen_start <= body.x);
+                assert!(layout.columns.last().unwrap().screen_end() >= body.right());
+                for pair in layout.columns.windows(2) {
+                    assert_eq!(pair[0].index + 1, pair[1].index);
+                    assert!((pair[0].screen_end() - pair[1].screen_start).abs() < 0.01);
+                }
+                let _ = pan_viewport(&sheet, &mut view, 97.3, 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn exact_grid_boundary_hits_the_following_cell() {
         let sheet = MockSheet::uniform();
         let view = viewport(ViewportOrigin::default(), 400.0, 200.0);

@@ -41,6 +41,11 @@ fn text(value: &str) -> CellValue {
 }
 
 fn paint(sheet: &TestSheet, overlay: GridOverlay) -> Vec<ClippedShape> {
+    paint_scrolled(sheet, overlay, 0.0)
+}
+
+/// Paints after scrolling right by `scroll_x` points.
+fn paint_scrolled(sheet: &TestSheet, overlay: GridOverlay, scroll_x: f64) -> Vec<ClippedShape> {
     let context = egui::Context::default();
     let mut controller = RendererController::new(sheet);
     let rect = Rect::from_min_size(ORIGIN, vec2(640.0, 400.0));
@@ -50,6 +55,7 @@ fn paint(sheet: &TestSheet, overlay: GridOverlay) -> Vec<ClippedShape> {
     };
     let output = context.run_ui(input, |ui| {
         let _ = controller.resize(sheet, rect.width(), rect.height(), 1.0);
+        let _ = controller.pan_by(sheet, scroll_x, 0.0);
         let _ = controller.paint(ui.painter(), rect, sheet, &overlay);
     });
     let shapes = output.shapes.clone();
@@ -193,4 +199,42 @@ fn the_selection_border_wraps_the_whole_range() {
     assert!((border.min.x - body_x()).abs() <= 1.0);
     assert!((border.max.x - (body_x() + 200.0)).abs() <= 2.0);
     assert!((border.max.y - (ORIGIN.y + COLUMN_HEADER_HEIGHT + 48.0)).abs() <= 2.0);
+}
+
+#[test]
+fn text_keeps_spilling_after_its_own_column_scrolls_away() {
+    let long = "a long title that spills over several empty columns";
+    let sheet = TestSheet::default().with(0, 0, text(long));
+    let start = texts(&paint(&sheet, GridOverlay::default()));
+    let unscrolled = find(&start, long);
+    assert!(unscrolled.right > body_x() + 250.0, "spills past column C");
+
+    for scroll in [50.0, 100.0, 150.0, 200.0, 250.0] {
+        let painted = texts(&paint_scrolled(&sheet, GridOverlay::default(), scroll));
+        let item = painted
+            .iter()
+            .find(|item| item.text == long)
+            .unwrap_or_else(|| panic!("the text vanished after scrolling {scroll}"));
+        assert_eq!(item.left, unscrolled.left - scroll as f32);
+        assert!(item.clip.left() >= body_x(), "never over the row headers");
+        assert!(item.clip.right() >= item.right, "not cut off on the right");
+    }
+}
+
+#[test]
+fn text_from_a_scrolled_away_column_stops_at_the_next_value() {
+    let long = "a long title that spills over several empty columns";
+    let sheet = TestSheet::default()
+        .with(0, 0, text(long))
+        .with(0, 1, CellValue::Number(7.0))
+        .with(1, 0, text(long))
+        .with(1, 3, CellValue::Number(8.0));
+    let painted = texts(&paint_scrolled(&sheet, GridOverlay::default(), 200.0));
+    let spilled = painted
+        .iter()
+        .filter(|item| item.text == long)
+        .collect::<Vec<_>>();
+    // Row 1 is blocked by B1, which is itself out of view; row 2 reaches D2.
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0].clip.right(), body_x() + 100.0);
 }

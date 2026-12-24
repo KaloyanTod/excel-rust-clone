@@ -26,6 +26,11 @@ pub const CELL_TEXT_PADDING: f32 = 5.0;
 const SELECTION_BORDER_WIDTH: f32 = 2.0;
 const OFFSCREEN_MARGIN: f32 = 8.0;
 
+/// Columns searched left of the view for text that spills into it.
+// ponytail: text starting further left than this is not drawn; raise the
+// limit (one cell lookup per visible row and column) if that ever shows.
+const SPILL_SEARCH_COLUMNS: usize = 64;
+
 const BODY_COLOR: Color32 = Color32::WHITE;
 const HEADER_COLOR: Color32 = Color32::from_rgb(241, 243, 246);
 const SELECTED_HEADER_COLOR: Color32 = Color32::from_rgb(214, 232, 255);
@@ -301,14 +306,22 @@ fn paint_cell_text(
     let body_painter = painter.with_clip_rect(frame.absolute(body));
     let font = cell_font(frame.zoom);
     let padding = CELL_TEXT_PADDING * frame.zoom;
-    let columns = &frame.layout.columns;
+    let columns = &columns_with_spill_sources(sheet, frame);
+    let first_visible = columns.partition_point(|column| column.screen_end() <= body.x);
     for row in &frame.layout.rows {
         if row.screen_end() <= body.y || row.screen_start >= body.bottom() {
             continue;
         }
-        for (column_slot, column) in columns.iter().enumerate() {
-            if column.screen_end() <= body.x || column.screen_start >= body.right() {
-                continue;
+        // Text from the nearest value left of the view may reach into it.
+        let spill_source = columns[..first_visible].iter().rposition(|column| {
+            sheet
+                .cell(CellPosition::new(row.index, column.index))
+                .is_some()
+        });
+        for column_slot in spill_source.into_iter().chain(first_visible..columns.len()) {
+            let column = &columns[column_slot];
+            if column.screen_start >= body.right() {
+                break;
             }
             let position = CellPosition::new(row.index, column.index);
             if Some(position) == editing_cell {
@@ -381,6 +394,31 @@ fn paint_cell_text(
             }
         }
     }
+}
+
+/// The layout's columns, preceded by the ones text could spill from.
+fn columns_with_spill_sources(sheet: &dyn SheetView, frame: &Frame<'_>) -> Vec<AxisCellLayout> {
+    let laid_out = &frame.layout.columns;
+    let Some(first) = laid_out.first() else {
+        return Vec::new();
+    };
+    let mut screen_start = first.screen_start;
+    let mut columns = (0..first.index)
+        .rev()
+        .take(SPILL_SEARCH_COLUMNS)
+        .map(|index| {
+            let size = sheet.column_width(index) * frame.zoom;
+            screen_start -= size;
+            AxisCellLayout {
+                index,
+                screen_start,
+                size,
+            }
+        })
+        .collect::<Vec<_>>();
+    columns.reverse();
+    columns.extend_from_slice(laid_out);
+    columns
 }
 
 /// Extends overflowing text across empty neighbors, as Excel does.
