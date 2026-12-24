@@ -708,6 +708,34 @@ fn a_failed_close_write_cancels_close_and_keeps_data() {
 }
 
 #[test]
+fn a_canceled_close_is_forgotten() {
+    let (mut session, recorder, now) = open(&[]);
+    type_into(&mut session, A1, "x");
+    session.request_close();
+    session.poll(now);
+    let writes = write_ids(&recorder.take());
+    session.handle_storage_event(
+        written(
+            writes[0],
+            Err(StorageError::Transaction("disk full".to_owned())),
+        ),
+        now,
+    );
+    assert!(session.status().contains("Close canceled"));
+
+    // Much later the changes are saved, and then the worker goes away.
+    let later = now + config().retry_max;
+    session.poll(later);
+    let retry = *write_ids(&recorder.take())
+        .last()
+        .expect("the write is retried");
+    session.handle_storage_event(written(retry, Ok(())), later);
+    session.handle_storage_event(StorageEvent::WorkerStopped, later);
+    assert_eq!(session.close_state(), CloseState::Stopped);
+    assert!(!session.ready_to_exit(), "the window must not close itself");
+}
+
+#[test]
 fn disconnected_storage_allows_exit() {
     let (mut session, recorder, now) = open(&[]);
     recorder.disconnected.set(true);
