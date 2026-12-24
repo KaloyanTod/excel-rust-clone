@@ -156,14 +156,18 @@ pub(super) fn infinite_scrollbar(
             }
         });
         let wanted_start = pointer_coordinate - grab_offset;
-        let next_start = wanted_start.clamp(axis.start(track), axis.start(track) + travel);
+        let (first_start, last_start) = (axis.start(track), axis.start(track) + travel);
+        let next_start = wanted_start.clamp(first_start, last_start);
         state.position = ((next_start - axis.start(track)) / travel).clamp(0.0, 1.0);
 
         // The sheet goes on where the track ends, so the thumb must not feel
-        // like the end of the sheet.
-        let direction = if state.position >= 1.0 {
+        // like the end of the sheet. A window without focus may never hear
+        // that the button was released.
+        let direction = if !ui.input(|input| input.focused) {
+            0.0
+        } else if wanted_start >= last_start {
             1.0
-        } else if state.position <= 0.0 && !at_start {
+        } else if wanted_start <= first_start && !at_start {
             -1.0
         } else {
             0.0
@@ -223,14 +227,19 @@ mod tests {
 
     use super::*;
 
-    const TRACK: egui::Rect = egui::Rect {
-        min: egui::pos2(0.0, 0.0),
-        max: egui::pos2(1_000.0, SCROLLBAR_THICKNESS),
-    };
+    fn track_from(left: f32, length: f32) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(left, 0.0),
+            egui::vec2(length, SCROLLBAR_THICKNESS),
+        )
+    }
+
     const EXTENT: f32 = 1_000.0;
 
     /// A horizontal scrollbar driven frame by frame at 60 frames a second.
     struct Track {
+        rect: egui::Rect,
+        focused: bool,
         context: egui::Context,
         state: InfiniteScrollbarState,
         time: f64,
@@ -241,7 +250,13 @@ mod tests {
 
     impl Track {
         fn new() -> Self {
+            Self::with_rect(track_from(0.0, 1_000.0))
+        }
+
+        fn with_rect(rect: egui::Rect) -> Self {
             let mut track = Self {
+                rect,
+                focused: true,
                 context: egui::Context::default(),
                 state: InfiniteScrollbarState::default(),
                 time: 0.0,
@@ -257,17 +272,18 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1_000.0, 600.0),
+                    egui::vec2(2_000.0, 600.0),
                 )),
                 time: Some(self.time),
+                focused: self.focused,
                 events,
                 ..Default::default()
             };
-            let (state, panned) = (&mut self.state, &mut self.panned);
+            let (rect, state, panned) = (self.rect, &mut self.state, &mut self.panned);
             let output = self.context.run_ui(input, |ui| {
                 let delta = infinite_scrollbar(
                     ui,
-                    TRACK,
+                    rect,
                     egui::Id::new("track"),
                     ScrollbarAxis::Horizontal,
                     state,
@@ -355,6 +371,35 @@ mod tests {
         assert_eq!(track.panned, 0.0);
         track.frames(5);
         assert!(!track.repaint_soon, "nothing is left to scroll");
+    }
+
+    #[test]
+    fn the_end_is_recognized_wherever_the_track_lies() {
+        for step in 0..200 {
+            let left = step as f32 * 0.37;
+            let length = 700.0 + step as f32 * 3.1;
+            let mut track = Track::with_rect(track_from(left, length));
+            track.grab(left + 5.0);
+            track.drag_to(left + length + 50.0);
+            let at_the_end = track.panned;
+            track.frames(10);
+            assert!(track.panned > at_the_end, "track at {left}, {length} long");
+        }
+    }
+
+    #[test]
+    fn a_release_lost_with_the_focus_does_not_scroll_forever() {
+        let mut track = Track::new();
+        track.grab(70.0);
+        track.drag_to(1_200.0);
+        track.frames(5);
+        // Alt+Tab: the button goes up over another window.
+        track.focused = false;
+        track.frame(vec![egui::Event::WindowFocused(false)]);
+        let left_at = track.panned;
+        track.frames(60);
+        assert_eq!(track.panned, left_at);
+        assert!(!track.repaint_soon, "idle must not repaint");
     }
 
     #[test]
