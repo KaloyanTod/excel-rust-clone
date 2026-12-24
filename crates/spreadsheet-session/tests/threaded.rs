@@ -198,6 +198,7 @@ fn a_dead_engine_shows_why_refuses_edits_and_closes_on_the_first_request() {
     });
 
     assert!(session.status().contains("stopped unexpectedly"));
+    assert!(session.engine_state().unsaved);
     assert!(!session.ready_to_exit(), "the user has not asked to close");
     assert!(session.commit_edit(false), "the open editor closes");
     assert_eq!(
@@ -214,7 +215,7 @@ fn a_dead_engine_shows_why_refuses_edits_and_closes_on_the_first_request() {
 }
 
 #[test]
-fn a_worker_that_dies_during_the_closing_save_does_not_block_the_close() {
+fn a_worker_that_dies_during_the_closing_save_is_shown_before_the_window_closes() {
     let file = NamedTempFile::new().expect("temporary workbook");
     let b2 = CellPosition::new(1, 1);
     let (engine, events) = start_with(
@@ -239,9 +240,17 @@ fn a_worker_that_dies_during_the_closing_save_does_not_block_the_close() {
     session.select(b2);
     session.begin_edit(EditTarget::Cell, Some("42".to_owned()));
     session.request_close();
-    run_until(&mut session, &engine, &events, "the close", |session| {
-        session.ready_to_exit()
+    run_until(&mut session, &engine, &events, "the stop", |session| {
+        session.close_state() == CloseState::Stopped
     });
     assert!(session.status().contains("disconnected"));
+    assert!(session.engine_state().unsaved);
+    assert!(
+        !session.ready_to_exit(),
+        "42 was lost; the user must see it"
+    );
+
+    session.request_close();
+    assert!(session.ready_to_exit());
     engine.join();
 }

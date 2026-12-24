@@ -133,6 +133,8 @@ fn run<S, E>(
     let state = |close| {
         EngineEvent::State(EngineState {
             close,
+            // Nobody is left to tell, so assume the worst.
+            unsaved: true,
             ..EngineState::default()
         })
     };

@@ -232,6 +232,14 @@ impl WorkbookSession {
                 if state.close_requested || state.close != CloseState::Open {
                     self.close_pending = false;
                 }
+                // Changes were lost while closing. Stay open to show the
+                // status; the next request closes.
+                if state.close == CloseState::Stopped
+                    && self.state.close != CloseState::Stopped
+                    && state.unsaved
+                {
+                    self.close_requested = false;
+                }
                 self.state = state;
             }
             EngineEvent::SelectionStats(stats) => self.stats = stats,
