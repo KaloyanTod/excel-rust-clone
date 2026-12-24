@@ -543,6 +543,28 @@ fn a_view_wider_than_one_batch_loads_each_chunk_once() {
 }
 
 #[test]
+fn undo_loads_the_cell_it_selects() {
+    let blocks = [0, 5, 9];
+    let (mut engine, recorder) =
+        open_with(&blocks.map(|block| ChunkKey::new(block, 0)), tiny_cache(0));
+    view(&mut engine, at(0, 0), Selection::single(top_of(5)));
+    engine.handle_command(EngineCommand::Edit {
+        seq: 1,
+        cell: CellId::new(0, 0),
+        value: Some(number(2.0)),
+    });
+    let _ = run_storage(&mut engine, &recorder);
+    view(&mut engine, top_of(9), Selection::single(top_of(9)));
+    let _ = run_storage(&mut engine, &recorder);
+    let _ = engine.take_events();
+
+    engine.handle_command(EngineCommand::Undo { seq: 2 });
+    let requested = run_storage(&mut engine, &recorder);
+    assert!(requested.contains(&ChunkKey::new(5, 0)), "{requested:?}");
+    assert!(sent(&engine.take_events(), ChunkKey::new(5, 0)));
+}
+
+#[test]
 fn a_canceled_close_catches_up_on_the_view() {
     for flush_fails in [false, true] {
         let (mut engine, recorder) = open(&[ChunkKey::new(0, 0), ChunkKey::new(2, 0)]);

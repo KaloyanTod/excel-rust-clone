@@ -39,6 +39,8 @@ impl Engine {
                     self.sheet.set_restore_point(self.selection.active());
                     self.events.push(EngineEvent::Select(self.selection));
                     self.refresh_active_pin();
+                    self.plan_view();
+                    self.sync_view();
                 }
                 self.status = match direction {
                     Direction::Undo => format!("Undid {label}"),
