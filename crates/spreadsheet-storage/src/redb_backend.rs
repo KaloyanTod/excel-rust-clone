@@ -7,7 +7,10 @@ use std::{
     time::Instant,
 };
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition, WriteTransaction,
+};
 use spreadsheet_core::{ChunkKey, ChunkShape, ChunkTotals, ChunkWriteSnapshot};
 
 use crate::{
@@ -15,6 +18,11 @@ use crate::{
     UnreadableChunk, WorkbookMetadataSnapshot, decode_chunk, decode_chunk_index_entry,
     decode_metadata, encode_chunk, encode_chunk_index_entry, encode_metadata,
 };
+
+/// Memory for redb's own page cache, which defaults to 1 GiB. It adds to the
+/// decoded chunk budget and mostly repeats what that cache holds, so it stays
+/// small. Write batches larger than half of it reach the file before commit.
+const PAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 const WORKBOOK_METADATA_KEY: &str = "workbook";
 
@@ -31,8 +39,14 @@ pub(crate) struct RedbBackend {
 
 impl RedbBackend {
     pub(crate) fn open(path: &Path) -> Result<Self, StorageError> {
-        let database =
-            Database::create(path).map_err(|error| StorageError::Open(error.to_string()))?;
+        let database = Database::builder()
+            .set_cache_size(PAGE_CACHE_BYTES)
+            .create(path)
+            .map_err(|error| StorageError::Open(error.to_string()))?;
+        Self::from_database(database)
+    }
+
+    fn from_database(database: Database) -> Result<Self, StorageError> {
         let backend = Self { database };
         backend.initialize_tables()?;
         Ok(backend)
@@ -56,34 +70,39 @@ impl RedbBackend {
         let chunk_shape = metadata
             .as_ref()
             .map_or_else(ChunkShape::default, |snapshot| snapshot.chunk_shape);
+        let index = read
+            .open_table(CHUNK_INDEX)
+            .map_err(|error| StorageError::Transaction(error.to_string()))?;
         let allocated_chunks = {
-            let table = read
+            let chunks = read
                 .open_table(CHUNKS)
                 .map_err(|error| StorageError::Transaction(error.to_string()))?;
-            let mut keys = HashSet::new();
-            let entries = table
-                .iter()
-                .map_err(|error| StorageError::Transaction(error.to_string()))?;
-            for entry in entries {
-                let (key, _) =
-                    entry.map_err(|error| StorageError::Transaction(error.to_string()))?;
-                let decoded = decode_chunk_key(key.value())?;
-                validate_chunk_key(decoded, chunk_shape).map_err(StorageError::CorruptMetadata)?;
-                if !keys.insert(decoded) {
-                    return Err(StorageError::CorruptMetadata(format!(
-                        "duplicate chunk table key {decoded:?}"
-                    )));
-                }
+            let count = |table: &ReadOnlyTable<&[u8], &[u8]>| {
+                table
+                    .len()
+                    .map_err(|error| StorageError::Transaction(error.to_string()))
+            };
+            // redb stores values beside their keys, so listing the chunk table
+            // reads every stored cell. Both tables are written in the same
+            // transaction, so equal counts mean the index has the same keys.
+            // Chunks from version 1 workbooks have no entry until they are
+            // rewritten, and a bad index key must not hide a chunk.
+            let indexed = if count(&index)? == count(&chunks)? {
+                chunk_keys(&index, chunk_shape)
+                    .inspect_err(|error| tracing::warn!(%error, "listing chunks without the index"))
+                    .ok()
+            } else {
+                None
+            };
+            match indexed {
+                Some(keys) => keys,
+                None => chunk_keys(&chunks, chunk_shape)?,
             }
-            keys
         };
         let (chunk_summaries, chunk_totals) = {
-            let table = read
-                .open_table(CHUNK_INDEX)
-                .map_err(|error| StorageError::Transaction(error.to_string()))?;
             let mut summaries = HashMap::new();
             let mut totals = HashMap::new();
-            let entries = table
+            let entries = index
                 .iter()
                 .map_err(|error| StorageError::Transaction(error.to_string()))?;
             for entry in entries {
@@ -242,10 +261,7 @@ impl RedbBackend {
         let encode_time_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
 
         let transaction_started = Instant::now();
-        let write = self
-            .database
-            .begin_write()
-            .map_err(|error| StorageError::Transaction(error.to_string()))?;
+        let write = self.begin_write()?;
         {
             let mut chunks = write
                 .open_table(CHUNKS)
@@ -299,10 +315,7 @@ impl RedbBackend {
     /// FIFO durability barrier for every earlier worker command.
     pub(crate) fn flush(&self) -> Result<(), StorageError> {
         let transaction_started = Instant::now();
-        let write = self
-            .database
-            .begin_write()
-            .map_err(|error| StorageError::Transaction(error.to_string()))?;
+        let write = self.begin_write()?;
         let result = write
             .commit()
             .map_err(|error| StorageError::Transaction(error.to_string()));
@@ -314,11 +327,21 @@ impl RedbBackend {
         result
     }
 
-    fn initialize_tables(&self) -> Result<(), StorageError> {
-        let write = self
+    /// Starts every write this backend makes. Quick repair saves redb's
+    /// allocator state in the commit; without it, reopening after a crash walks
+    /// the whole file. Only the last commit before the crash counts, so no
+    /// write may skip it.
+    fn begin_write(&self) -> Result<WriteTransaction, StorageError> {
+        let mut write = self
             .database
             .begin_write()
             .map_err(|error| StorageError::Transaction(error.to_string()))?;
+        write.set_quick_repair(true);
+        Ok(write)
+    }
+
+    fn initialize_tables(&self) -> Result<(), StorageError> {
+        let write = self.begin_write()?;
         {
             let _metadata = write
                 .open_table(METADATA)
@@ -338,6 +361,28 @@ impl RedbBackend {
             .commit()
             .map_err(|error| StorageError::Transaction(error.to_string()))
     }
+}
+
+/// Lists the keys of a table keyed by chunk. This also reads every value.
+fn chunk_keys(
+    table: &ReadOnlyTable<&[u8], &[u8]>,
+    shape: ChunkShape,
+) -> Result<HashSet<ChunkKey>, StorageError> {
+    let mut keys = HashSet::new();
+    let entries = table
+        .iter()
+        .map_err(|error| StorageError::Transaction(error.to_string()))?;
+    for entry in entries {
+        let (key, _) = entry.map_err(|error| StorageError::Transaction(error.to_string()))?;
+        let decoded = decode_chunk_key(key.value())?;
+        validate_chunk_key(decoded, shape).map_err(StorageError::CorruptMetadata)?;
+        if !keys.insert(decoded) {
+            return Err(StorageError::CorruptMetadata(format!(
+                "duplicate chunk table key {decoded:?}"
+            )));
+        }
+    }
+    Ok(keys)
 }
 
 fn validate_chunk_key(key: ChunkKey, shape: ChunkShape) -> Result<(), String> {
@@ -383,9 +428,19 @@ pub fn decode_chunk_key(bytes: &[u8]) -> Result<ChunkKey, StorageError> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        collections::HashSet,
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
-    use redb::{ReadableDatabase, TableHandle};
+    use redb::{
+        Database, ReadableDatabase, RepairSession, StorageBackend, Table, TableHandle,
+        backends::InMemoryBackend,
+    };
     use spreadsheet_core::{
         Cell, CellPosition, CellValue, ChunkKey, ChunkShape, ChunkSummary, ChunkWriteSnapshot,
         DecodedChunk, LocalCellPosition,
@@ -420,6 +475,223 @@ mod tests {
             Cell::new(CellValue::Text("durable".to_owned())),
         );
         chunk
+    }
+
+    /// An in-memory workbook file that counts the bytes redb reads from it and
+    /// can be copied while the database is open.
+    #[derive(Debug, Clone, Default)]
+    struct MemoryFile {
+        file: Arc<InMemoryBackend>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl MemoryFile {
+        /// The file as a crash at this moment would leave it.
+        fn crashed_copy(&self) -> InMemoryBackend {
+            let mut bytes = vec![0; self.file.len().expect("length") as usize];
+            StorageBackend::read(&*self.file, 0, &mut bytes).expect("file reads");
+            let copy = InMemoryBackend::new();
+            copy.set_len(bytes.len() as u64).expect("copy grows");
+            StorageBackend::write(&copy, 0, &bytes).expect("copy writes");
+            copy
+        }
+    }
+
+    impl StorageBackend for MemoryFile {
+        fn len(&self) -> io::Result<u64> {
+            self.file.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            let _ = self.bytes_read.fetch_add(out.len(), Ordering::Relaxed);
+            StorageBackend::read(&*self.file, offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.file.set_len(len)
+        }
+
+        fn sync_data(&self) -> io::Result<()> {
+            self.file.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+            StorageBackend::write(&*self.file, offset, data)
+        }
+    }
+
+    /// Stores one copy of `data` per row block below `count` and returns the keys.
+    fn write_column_of_chunks(
+        backend: &RedbBackend,
+        count: u64,
+        data: DecodedChunk,
+    ) -> HashSet<ChunkKey> {
+        let data = Arc::new(data);
+        let snapshots = (0..count)
+            .map(|row_block| ChunkWriteSnapshot {
+                key: ChunkKey::new(row_block, 0),
+                generation: 1,
+                data: data.clone(),
+            })
+            .collect::<Vec<_>>();
+        let _ = backend
+            .write_chunks(&snapshots, Some(&metadata()), ChunkShape::default())
+            .expect("chunks commit");
+        snapshots.iter().map(|snapshot| snapshot.key).collect()
+    }
+
+    /// Changes `chunk_index` behind the backend's back.
+    fn edit_index(backend: &RedbBackend, edit: impl FnOnce(&mut Table<&[u8], &[u8]>)) {
+        let write = backend.database.begin_write().expect("write transaction");
+        edit(&mut write.open_table(super::CHUNK_INDEX).expect("index table"));
+        write.commit().expect("index edit commits");
+    }
+
+    #[test]
+    fn opening_a_workbook_does_not_read_its_chunks() {
+        // Without a page cache every page redb touches is read from the file.
+        let file = MemoryFile::default();
+        let database = Database::builder()
+            .set_cache_size(0)
+            .create_with_backend(file.clone())
+            .expect("database opens");
+        let backend = RedbBackend::from_database(database).expect("tables initialize");
+        let mut data = DecodedChunk::default();
+        let mut noise = 1_u64;
+        for row in 0..4096 {
+            for column in 0..4 {
+                noise = noise
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let _ = data.set_cell(
+                    LocalCellPosition::new(row, column),
+                    Cell::new(CellValue::Number(noise as f64)),
+                );
+            }
+        }
+        let chunk_bytes = crate::encode_chunk(ChunkShape::default(), &data)
+            .expect("chunk encodes")
+            .len();
+        let keys = write_column_of_chunks(&backend, 8, data);
+
+        let _ = file.bytes_read.swap(0, Ordering::Relaxed);
+        let opened = backend.open_workbook().expect("workbook opens");
+        let bytes_read = file.bytes_read.load(Ordering::Relaxed);
+
+        assert_eq!(opened.allocated_chunks, keys);
+        assert_eq!(opened.chunk_summaries.len(), keys.len());
+        assert!(
+            bytes_read < chunk_bytes,
+            "read {bytes_read} bytes to list 8 chunks of {chunk_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn a_crash_after_any_commit_reopens_without_a_full_repair() {
+        let file = MemoryFile::default();
+        let database = Database::builder()
+            .create_with_backend(file.clone())
+            .expect("database opens");
+        let backend = RedbBackend::from_database(database).expect("tables initialize");
+        // redb calls back only when it has to walk the whole file.
+        let crash = |moment: &str| {
+            let reopened = Database::builder()
+                .set_repair_callback(RepairSession::abort)
+                .create_with_backend(file.crashed_copy());
+            assert!(reopened.is_ok(), "crash after {moment}: {reopened:?}");
+        };
+        crash("creating the tables");
+        let _ = write_column_of_chunks(&backend, 1, populated_chunk());
+        crash("a chunk write");
+        backend.flush().expect("flush succeeds");
+        crash("a flush");
+    }
+
+    #[test]
+    fn chunks_without_an_index_entry_are_still_listed() {
+        let directory = tempdir().expect("temporary directory");
+        let backend =
+            RedbBackend::open(&directory.path().join("workbook.redb")).expect("database opens");
+        let keys = write_column_of_chunks(&backend, 3, populated_chunk());
+        let unindexed = ChunkKey::new(1, 0);
+        edit_index(&backend, |index| {
+            let _ = index
+                .remove(encode_chunk_key(unindexed).as_slice())
+                .expect("entry removes");
+        });
+
+        let opened = backend.open_workbook().expect("workbook opens");
+        assert_eq!(opened.allocated_chunks, keys);
+        assert_eq!(opened.chunk_summaries.len(), 2);
+        assert!(!opened.chunk_summaries.contains_key(&unindexed));
+    }
+
+    #[test]
+    fn a_malformed_index_key_does_not_hide_the_chunk_it_replaced() {
+        let directory = tempdir().expect("temporary directory");
+        let backend =
+            RedbBackend::open(&directory.path().join("workbook.redb")).expect("database opens");
+        let keys = write_column_of_chunks(&backend, 3, populated_chunk());
+        let outside = encode_chunk_key(ChunkKey::new(u64::MAX, 0));
+        let mut replaced = encode_chunk_key(ChunkKey::new(1, 0)).to_vec();
+        // Both stand-ins keep the two tables the same length.
+        for unusable in [[1_u8, 2, 3].as_slice(), outside.as_slice()] {
+            edit_index(&backend, |index| {
+                let entry = index
+                    .remove(replaced.as_slice())
+                    .expect("entry removes")
+                    .expect("entry exists")
+                    .value()
+                    .to_vec();
+                let _ = index
+                    .insert(unusable, entry.as_slice())
+                    .expect("entry inserts");
+            });
+            replaced = unusable.to_vec();
+
+            let opened = backend.open_workbook().expect("workbook opens");
+            assert_eq!(opened.allocated_chunks, keys, "index key {unusable:?}");
+            assert_eq!(opened.chunk_summaries.len(), 2, "index key {unusable:?}");
+        }
+    }
+
+    #[test]
+    fn a_chunk_key_outside_the_sheet_is_corrupt_metadata() {
+        let directory = tempdir().expect("temporary directory");
+        let backend =
+            RedbBackend::open(&directory.path().join("workbook.redb")).expect("database opens");
+        let outside = encode_chunk_key(ChunkKey::new(u64::MAX, 0));
+        let write = backend.database.begin_write().expect("write transaction");
+        for table in [super::CHUNKS, super::CHUNK_INDEX] {
+            let mut table = write.open_table(table).expect("table opens");
+            let _ = table
+                .insert(outside.as_slice(), [1_u8].as_slice())
+                .expect("key inserts");
+        }
+        write.commit().expect("keys commit");
+        assert!(matches!(
+            backend.open_workbook(),
+            Err(StorageError::CorruptMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn an_undecodable_index_entry_still_lists_its_chunk() {
+        let directory = tempdir().expect("temporary directory");
+        let backend =
+            RedbBackend::open(&directory.path().join("workbook.redb")).expect("database opens");
+        let keys = write_column_of_chunks(&backend, 3, populated_chunk());
+        let damaged = ChunkKey::new(1, 0);
+        edit_index(&backend, |index| {
+            let _ = index
+                .insert(encode_chunk_key(damaged).as_slice(), [9_u8].as_slice())
+                .expect("entry inserts");
+        });
+
+        let opened = backend.open_workbook().expect("workbook opens");
+        assert_eq!(opened.allocated_chunks, keys);
+        assert_eq!(opened.chunk_summaries.len(), 2);
+        assert!(!opened.chunk_summaries.contains_key(&damaged));
     }
 
     #[test]
