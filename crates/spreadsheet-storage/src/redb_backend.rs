@@ -225,7 +225,7 @@ impl RedbBackend {
             validate_chunk_key(snapshot.key, shape).map_err(StorageError::Codec)?;
             for (local, _) in snapshot.data.iter() {
                 shape
-                    .global_id(snapshot.key, *local)
+                    .global_id(snapshot.key, local)
                     .map_err(|error| StorageError::Codec(error.to_string()))?;
             }
             if !seen.insert(snapshot.key) {

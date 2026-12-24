@@ -1,5 +1,7 @@
 //! Chunks: schema 2 stores cells by column with a text palette; schema 1 still decodes.
 
+use spreadsheet_core::ChunkBuilder;
+
 use super::*;
 
 /// Row-oriented chunks with text and numbers only. Still decoded.
@@ -75,6 +77,7 @@ pub fn encode_chunk(shape: ChunkShape, chunk: &DecodedChunk) -> Result<Vec<u8>, 
         .validate_for_shape(shape)
         .map_err(|error| StorageError::Codec(error.to_string()))?;
 
+    // Cells arrive in row order within each column.
     let mut by_column = BTreeMap::<u32, Vec<(u32, &CellValue)>>::new();
     for (local, cell) in chunk.iter() {
         by_column
@@ -85,8 +88,7 @@ pub fn encode_chunk(shape: ChunkShape, chunk: &DecodedChunk) -> Result<Vec<u8>, 
     let mut palette = HashMap::<&str, u32>::new();
     let mut texts = Vec::<String>::new();
     let mut columns = Vec::with_capacity(by_column.len());
-    for (local_column, mut cells) in by_column {
-        cells.sort_unstable_by_key(|(row, _)| *row);
+    for (local_column, cells) in by_column {
         let mut section = ColumnSectionV2 {
             local_column,
             row_deltas: Vec::with_capacity(cells.len()),
@@ -284,7 +286,7 @@ fn decode_chunk_v2(
     dto: PersistedChunkV2,
 ) -> Result<DecodedChunk, StorageError> {
     let PersistedChunkV2 { texts, columns, .. } = dto;
-    let mut chunk = DecodedChunk::default();
+    let mut chunk = ChunkBuilder::default();
     let mut previous_column = None;
     let mut farthest = None::<LocalCellPosition>;
     for section in columns {
@@ -382,7 +384,7 @@ fn decode_chunk_v2(
                 }
             };
             let local = LocalCellPosition::new(next, column);
-            let _ = chunk.set_cell(local, Cell::new(value));
+            chunk.push(local, Cell::new(value));
             farthest = Some(LocalCellPosition::new(
                 farthest.map_or(next, |far| far.row.max(next)),
                 column,
@@ -397,7 +399,7 @@ fn decode_chunk_v2(
             )
         })?;
     }
-    Ok(chunk)
+    Ok(chunk.finish())
 }
 
 fn corrupt_chunk(key: ChunkKey, reason: impl Into<String>) -> StorageError {
@@ -515,6 +517,74 @@ mod tests {
             "negative zero is canonical"
         );
         assert_eq!(dto.columns[1].booleans, [0b101]);
+    }
+
+    /// The file format depends on these bytes. Only a new `lz4_flex` that
+    /// compresses differently may change them without a new schema version.
+    #[test]
+    fn encoded_bytes_match_files_already_written() {
+        let filled = |cells: &mut dyn Iterator<Item = (u32, u32, CellValue)>| {
+            let mut chunk = DecodedChunk::default();
+            for (row, column, value) in cells {
+                let _ = chunk.set_cell(LocalCellPosition::new(row, column), Cell::new(value));
+            }
+            chunk
+        };
+        let dense = filled(&mut (0..4096).flat_map(|row| {
+            (0..64).map(move |column| {
+                let value = f64::from(row * 64 + column) / 4.0 - 1000.0;
+                (row, column, CellValue::Number(value))
+            })
+        }));
+        // 1,777 is coprime to the chunk's 262,144 cells, so no cell repeats.
+        let sparse = filled(&mut (0..2_000_u32).map(|index| {
+            let slot = index * 1_777 % 262_144;
+            let value = match index % 5 {
+                0 => CellValue::Text(format!("label {}", index % 40)),
+                1 => CellValue::Bool(index % 3 == 0),
+                2 => CellValue::Error(ErrorKind::ALL[index as usize % 10]),
+                _ => CellValue::Number(f64::from(index) * 0.37),
+            };
+            (slot / 64, slot % 64, value)
+        }));
+        // Row by row, "b" comes first; column by column, "a" does.
+        let palette = filled(
+            &mut [
+                (0, 1, "b"),
+                (1, 0, "a"),
+                (2, 1, "a"),
+                (2, 0, "c"),
+                (3, 2, "b"),
+            ]
+            .into_iter()
+            .map(|(row, column, text)| (row, column, CellValue::Text(text.to_owned()))),
+        );
+        assert_eq!(decoded_dto(&palette).texts, ["a", "c", "b"]);
+
+        // FNV-1a: the standard library's hashers may change between releases.
+        let fingerprint = |chunk: &DecodedChunk| {
+            let bytes = encode_chunk(ChunkShape::default(), chunk).expect("chunk encodes");
+            let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+            (bytes.len(), hash)
+        };
+        assert_eq!(
+            [
+                fingerprint(&DecodedChunk::default()),
+                fingerprint(&palette),
+                fingerprint(&mixed_chunk()),
+                fingerprint(&sparse),
+                fingerprint(&dense),
+            ],
+            [
+                (8, 0xb570_0acb_534c_e1c0),
+                (49, 0x55fd_4c97_ddbb_4665),
+                (94, 0xd1f6_5687_2b02_a56b),
+                (5956, 0x737e_bb8c_332b_d5e0),
+                (1_054_963, 0x0a49_7f18_653f_5e8a),
+            ]
+        );
     }
 
     #[test]

@@ -6,8 +6,6 @@
 //! chunk's cells, so summing a huge range touches only the chunks at its
 //! edges.
 
-use std::collections::BTreeMap;
-
 use crate::{CellValue, ChunkSummary, DecodedChunk};
 
 /// Compensated (Neumaier) summation: accurate when large values cancel.
@@ -61,35 +59,34 @@ impl ChunkTotals {
     /// Computes the totals of a chunk's cells.
     #[must_use]
     pub fn of(chunk: &DecodedChunk) -> Self {
-        let mut columns = BTreeMap::<u32, (ColumnTotals, NeumaierSum)>::new();
+        let mut columns = Vec::<(u32, ColumnTotals)>::new();
+        let mut sum = NeumaierSum::default();
         for (local, cell) in chunk.iter() {
-            let (totals, sum) = columns.entry(local.column).or_insert((
-                ColumnTotals {
-                    cells: 0,
-                    numbers: 0,
-                    sum: 0.0,
-                    min: f64::INFINITY,
-                    max: f64::NEG_INFINITY,
-                },
-                NeumaierSum::default(),
-            ));
+            // Cells arrive column by column.
+            if columns.last().is_none_or(|(last, _)| *last != local.column) {
+                sum = NeumaierSum::default();
+                columns.push((
+                    local.column,
+                    ColumnTotals {
+                        cells: 0,
+                        numbers: 0,
+                        sum: 0.0,
+                        min: f64::INFINITY,
+                        max: f64::NEG_INFINITY,
+                    },
+                ));
+            }
+            let (_, totals) = columns.last_mut().expect("a column was just added");
             totals.cells += 1;
             if let CellValue::Number(number) = cell.value {
                 totals.numbers += 1;
                 sum.add(number);
+                totals.sum = sum.value();
                 totals.min = totals.min.min(number);
                 totals.max = totals.max.max(number);
             }
         }
-        Self {
-            columns: columns
-                .into_iter()
-                .map(|(column, (mut totals, sum))| {
-                    totals.sum = sum.value();
-                    (column, totals)
-                })
-                .collect(),
-        }
+        Self { columns }
     }
 
     /// Builds totals from stored columns, or `None` unless the columns are

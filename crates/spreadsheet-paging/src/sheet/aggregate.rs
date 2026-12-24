@@ -66,7 +66,7 @@ impl VirtualSheet {
             };
             scanned.push(key);
             for (local, cell) in entry.data.iter() {
-                let Ok(id) = self.chunk_shape.global_id(key, *local) else {
+                let Ok(id) = self.chunk_shape.global_id(key, local) else {
                     continue;
                 };
                 if let (Some(row), Some(column)) = (

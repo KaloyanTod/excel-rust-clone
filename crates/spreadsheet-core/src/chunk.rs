@@ -4,7 +4,10 @@
 //! means its entire logical region is empty. [`DecodedChunk`] therefore stores
 //! only populated cells and never allocates logical padding.
 
-use std::{collections::HashMap, mem::size_of};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    mem::replace,
+};
 
 use crate::{Cell, CellId, CellPosition, CellValue, SheetError};
 
@@ -212,70 +215,167 @@ impl LocalCellPosition {
     }
 }
 
+/// Rows covered by one block: one bit each in [`Block::present`].
+const BLOCK_ROWS: u32 = u64::BITS;
+
+/// The column above the row divided by [`BLOCK_ROWS`]: one integer that sorts
+/// by column, then row. The map compares it faster than a pair.
+type BlockKey = u64;
+
+/// The populated cells of [`BLOCK_ROWS`] consecutive rows of one column.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Block {
+    /// Bit `n` is set when the block's `n`th row holds a cell. Never zero in
+    /// a stored block.
+    present: u64,
+    /// The populated cells in row order.
+    cells: Vec<Cell>,
+}
+
+impl Block {
+    /// Index in `cells` of the row with bit `bit`: the populated rows above it.
+    const fn index_of(&self, bit: u64) -> usize {
+        (self.present & (bit - 1)).count_ones() as usize
+    }
+
+    /// Adds a cell to the empty row with bit `bit`. Returns the bytes this
+    /// added to the capacity.
+    fn insert(&mut self, bit: u64, cell: Cell) -> usize {
+        let (len, capacity) = (self.cells.len(), self.cells.capacity());
+        if len == capacity {
+            // `Vec` would start at four cells and could outgrow the block.
+            self.cells
+                .reserve_exact(len.clamp(1, BLOCK_ROWS as usize - len));
+        }
+        self.cells.insert(self.index_of(bit), cell);
+        self.present |= bit;
+        size_of::<Cell>() * (self.cells.capacity() - capacity)
+    }
+}
+
+/// Splits a local position into its block and its bit in that block.
+fn block_address(local: LocalCellPosition) -> (BlockKey, u64) {
+    let block_row = u64::from(local.row / BLOCK_ROWS);
+    (
+        u64::from(local.column) << 32 | block_row,
+        1 << (local.row % BLOCK_ROWS),
+    )
+}
+
 /// A decoded sparse chunk containing populated cells only.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct DecodedChunk {
-    cells: HashMap<LocalCellPosition, Cell>,
-    /// Sum of text capacities, maintained on every mutation so memory
-    /// estimates never rescan the chunk.
-    text_bytes: usize,
+    blocks: BTreeMap<BlockKey, Block>,
+    /// Number of populated cells.
+    len: usize,
+    /// Sum of cell and text capacities, maintained on every mutation so
+    /// memory estimates never rescan the chunk.
+    cell_bytes: usize,
+}
+
+impl Clone for DecodedChunk {
+    /// Cloned vectors and strings have no spare capacity, so the bytes are
+    /// counted again.
+    fn clone(&self) -> Self {
+        Self::from_blocks(self.blocks.clone())
+    }
 }
 
 impl PartialEq for DecodedChunk {
     fn eq(&self, other: &Self) -> bool {
-        self.cells == other.cells
+        self.blocks == other.blocks
     }
 }
 
 impl DecodedChunk {
+    fn from_blocks(blocks: BTreeMap<BlockKey, Block>) -> Self {
+        let mut chunk = Self {
+            blocks,
+            ..Self::default()
+        };
+        for block in chunk.blocks.values() {
+            chunk.len += block.cells.len();
+            chunk.cell_bytes += size_of::<Cell>() * block.cells.capacity()
+                + block.cells.iter().map(text_capacity).sum::<usize>();
+        }
+        chunk
+    }
+
     /// Returns a populated local cell, or `None` for the default empty cell.
     #[must_use]
     pub fn cell(&self, local: LocalCellPosition) -> Option<&Cell> {
-        self.cells.get(&local)
+        let (key, bit) = block_address(local);
+        let block = self.blocks.get(&key)?;
+        (block.present & bit != 0).then(|| &block.cells[block.index_of(bit)])
     }
 
     /// Inserts or replaces one populated cell.
     pub fn set_cell(&mut self, local: LocalCellPosition, cell: Cell) -> Option<Cell> {
-        self.text_bytes = self.text_bytes.saturating_add(text_capacity(&cell));
-        let previous = self.cells.insert(local, cell);
-        if let Some(previous) = &previous {
-            self.text_bytes = self.text_bytes.saturating_sub(text_capacity(previous));
+        let (key, bit) = block_address(local);
+        let block = self.blocks.entry(key).or_default();
+        self.cell_bytes += text_capacity(&cell);
+        if block.present & bit != 0 {
+            let index = block.index_of(bit);
+            let previous = replace(&mut block.cells[index], cell);
+            self.cell_bytes -= text_capacity(&previous);
+            return Some(previous);
         }
-        previous
+        self.cell_bytes += block.insert(bit, cell);
+        self.len += 1;
+        None
     }
 
     /// Removes one populated cell.
     pub fn clear_cell(&mut self, local: LocalCellPosition) -> Option<Cell> {
-        let previous = self.cells.remove(&local);
-        if let Some(previous) = &previous {
-            self.text_bytes = self.text_bytes.saturating_sub(text_capacity(previous));
+        let (key, bit) = block_address(local);
+        let Entry::Occupied(mut entry) = self.blocks.entry(key) else {
+            return None;
+        };
+        let block = entry.get_mut();
+        if block.present & bit == 0 {
+            return None;
         }
-        previous
+        let previous = block.cells.remove(block.index_of(bit));
+        block.present ^= bit;
+        self.len -= 1;
+        self.cell_bytes -= text_capacity(&previous);
+        if block.present == 0 {
+            self.cell_bytes -= size_of::<Cell>() * block.cells.capacity();
+            let _ = entry.remove();
+        }
+        Some(previous)
     }
 
     /// Returns whether the chunk has no populated records.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
+        self.len == 0
     }
 
     /// Returns the number of populated cell records.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.cells.len()
+        self.len
     }
 
-    /// Iterates populated records in unspecified order.
+    /// Iterates populated records in column order, then row order.
     ///
-    /// Persistence adapters should sort these records by local position before
-    /// deterministic serialization.
-    pub fn iter(&self) -> impl Iterator<Item = (&LocalCellPosition, &Cell)> {
-        self.cells.iter()
+    /// Persistence and per-column totals rely on this order.
+    pub fn iter(&self) -> impl Iterator<Item = (LocalCellPosition, &Cell)> {
+        self.blocks.iter().flat_map(|(key, block)| {
+            let (column, block_row) = ((key >> 32) as u32, *key as u32);
+            let mut rest = block.present;
+            block.cells.iter().map(move |cell| {
+                let row = block_row * BLOCK_ROWS + rest.trailing_zeros();
+                rest &= rest - 1;
+                (LocalCellPosition::new(row, column), cell)
+            })
+        })
     }
 
     /// Validates all stored local positions against `shape`.
     pub fn validate_for_shape(&self, shape: ChunkShape) -> Result<(), SheetError> {
-        for local in self.cells.keys().copied() {
+        for (local, _) in self.iter() {
             if !shape.contains_local(local) {
                 return Err(SheetError::LocalPositionOutOfBounds { local, shape });
             }
@@ -286,7 +386,7 @@ impl DecodedChunk {
     /// Computes the exact summary of populated cells, or `None` when empty.
     #[must_use]
     pub fn summary(&self) -> Option<ChunkSummary> {
-        let mut locals = self.cells.keys().copied();
+        let mut locals = self.iter().map(|(local, _)| local);
         let first = locals.next()?;
         let mut summary = ChunkSummary::single(first);
         for local in locals {
@@ -298,20 +398,54 @@ impl DecodedChunk {
     /// Estimates allocator-backed decoded memory used by this chunk.
     ///
     /// This is deliberately an estimate rather than process RSS. It includes
-    /// the chunk value, hash-table capacity, keys, cell enums, and text string
-    /// capacities.
+    /// the chunk value, the block map at its lowest possible occupancy, and
+    /// the capacity of every cell vector and text string.
     ///
     /// The estimate is maintained incrementally and costs O(1).
     #[must_use]
     pub fn estimated_decoded_bytes(&self) -> usize {
-        let bucket_bytes = size_of::<LocalCellPosition>()
-            .saturating_add(size_of::<Cell>())
-            .saturating_add(1)
-            .saturating_mul(self.cells.capacity());
-        size_of::<Self>()
-            .saturating_add(bucket_bytes)
-            .saturating_add(self.text_bytes)
+        size_of::<Self>() + map_bytes(self.blocks.len()) + self.cell_bytes
     }
+}
+
+/// Builds a chunk from cells already in [`DecodedChunk::iter`] order, without
+/// searching for the place of each one.
+#[derive(Debug, Default)]
+pub struct ChunkBuilder {
+    blocks: Vec<(BlockKey, Block)>,
+}
+
+impl ChunkBuilder {
+    /// Adds the next cell.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `local` comes after every cell added before.
+    pub fn push(&mut self, local: LocalCellPosition, cell: Cell) {
+        let (key, bit) = block_address(local);
+        if self.blocks.last().is_none_or(|(last, _)| *last < key) {
+            self.blocks.push((key, Block::default()));
+        }
+        let (last, block) = self.blocks.last_mut().expect("a block was just added");
+        assert!(
+            *last == key && block.present < bit,
+            "{local:?} is out of order"
+        );
+        let _ = block.insert(bit, cell);
+    }
+
+    /// Returns the chunk holding every added cell.
+    #[must_use]
+    pub fn finish(self) -> DecodedChunk {
+        DecodedChunk::from_blocks(self.blocks.into_iter().collect())
+    }
+}
+
+/// The most a standard B-tree map of `blocks` blocks can occupy: its nodes
+/// have room for 11 entries and all but the root hold at least 5.
+const fn map_bytes(blocks: usize) -> usize {
+    const NODE_HEADER: usize = 16;
+    blocks.div_ceil(5) * (NODE_HEADER + 11 * size_of::<(BlockKey, Block)>())
 }
 
 fn text_capacity(cell: &Cell) -> usize {
@@ -381,8 +515,13 @@ impl ChunkSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{CellRegion, ChunkKey, ChunkShape, ChunkSummary, DecodedChunk, LocalCellPosition};
-    use crate::{Cell, CellId, CellValue, SheetError};
+    use std::collections::BTreeMap;
+
+    use super::{
+        CellRegion, ChunkBuilder, ChunkKey, ChunkShape, ChunkSummary, DecodedChunk,
+        LocalCellPosition, map_bytes,
+    };
+    use crate::{Cell, CellId, CellValue, ErrorKind, SheetError};
 
     #[test]
     fn address_conversion_crosses_every_chunk_boundary() {
@@ -454,16 +593,17 @@ mod tests {
     }
 
     fn full_scan_estimate(chunk: &DecodedChunk) -> usize {
-        let bucket_bytes =
-            (std::mem::size_of::<LocalCellPosition>() + std::mem::size_of::<Cell>() + 1)
-                * chunk.cells.capacity();
-        chunk.cells.values().fold(
-            std::mem::size_of::<DecodedChunk>() + bucket_bytes,
-            |total, cell| match &cell.value {
-                CellValue::Text(text) => total + text.capacity(),
-                _ => total,
-            },
-        )
+        let mut total = size_of::<DecodedChunk>() + map_bytes(chunk.blocks.len());
+        for block in chunk.blocks.values() {
+            assert!(!block.cells.is_empty(), "empty blocks are removed");
+            total += size_of::<Cell>() * block.cells.capacity();
+            for cell in &block.cells {
+                if let CellValue::Text(text) = &cell.value {
+                    total += text.capacity();
+                }
+            }
+        }
+        total
     }
 
     #[test]
@@ -497,6 +637,172 @@ mod tests {
             }
             assert_eq!(chunk.estimated_decoded_bytes(), full_scan_estimate(&chunk));
         }
+    }
+
+    /// Compares the chunk with a sorted map over random edits, at the block
+    /// boundaries and at the ends of the coordinate range.
+    #[test]
+    fn random_edits_match_a_naive_model() {
+        const COLUMNS: [u32; 3] = [0, 63, u32::MAX];
+        const FAR_ROWS: [u32; 6] = [191, 192, 4094, 4095, u32::MAX - 1, u32::MAX];
+        let rows = (0..130).chain(FAR_ROWS).collect::<Vec<_>>();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        // The low bits of successive xorshift states are not independent.
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as usize % bound
+        };
+        let shape = ChunkShape::default();
+        let mut chunk = DecodedChunk::default();
+        // Keyed by column, then row: the documented iteration order.
+        let mut model = BTreeMap::<(u32, u32), Cell>::new();
+        for step in 0..6_000 {
+            let (row, column) = (rows[next(rows.len())], COLUMNS[next(COLUMNS.len())]);
+            let local = LocalCellPosition::new(row, column);
+            // Phases of almost only sets, then almost only clears, take
+            // blocks from empty to full and back.
+            let clear = (next(30) == 0) == (step / 1_500 % 2 == 0);
+            let before = chunk.clone();
+            let (previous, expected) = if clear {
+                (chunk.clear_cell(local), model.remove(&(column, row)))
+            } else {
+                let cell = Cell::new(match next(4) {
+                    0 => {
+                        let mut roomy = String::with_capacity(next(40));
+                        roomy.push_str(["a", "longer text"][next(2)]);
+                        CellValue::Text(roomy)
+                    }
+                    1 => CellValue::Bool(next(2) == 0),
+                    2 => CellValue::Error(ErrorKind::ALL[next(10)]),
+                    _ => CellValue::Number(f64::from(step)),
+                });
+                (
+                    chunk.set_cell(local, cell.clone()),
+                    model.insert((column, row), cell),
+                )
+            };
+            assert_eq!(previous, expected, "step {step}: previous cell");
+            assert_eq!(
+                chunk == before,
+                previous.as_ref() == model.get(&(column, row)),
+                "step {step}: equal only when nothing changed"
+            );
+            assert_eq!(chunk.len(), model.len(), "step {step}: length");
+            assert_eq!(chunk.is_empty(), model.is_empty(), "step {step}");
+            assert_eq!(
+                chunk.estimated_decoded_bytes(),
+                full_scan_estimate(&chunk),
+                "step {step}: bytes"
+            );
+            if step % 5 != 0 {
+                continue;
+            }
+
+            assert!(
+                chunk
+                    .iter()
+                    .map(|(local, cell)| ((local.column, local.row), cell))
+                    .eq(model.iter().map(|(key, cell)| (*key, cell))),
+                "step {step}: iteration order and content"
+            );
+            for column in COLUMNS {
+                for row in &rows {
+                    assert_eq!(
+                        chunk.cell(LocalCellPosition::new(*row, column)),
+                        model.get(&(column, *row)),
+                        "step {step}: row {row} of column {column}"
+                    );
+                }
+            }
+            let mut positions = model
+                .keys()
+                .map(|(column, row)| LocalCellPosition::new(*row, *column))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                chunk.validate_for_shape(shape).is_ok(),
+                positions.iter().all(|local| shape.contains_local(*local)),
+                "step {step}: validation"
+            );
+            let summary = positions.split_first().map(|(first, rest)| {
+                let mut summary = ChunkSummary::single(*first);
+                rest.iter().for_each(|local| summary.include(*local));
+                summary
+            });
+            assert_eq!(chunk.summary(), summary, "step {step}: summary");
+
+            positions.sort_unstable();
+            let mut row_major = DecodedChunk::default();
+            for local in positions {
+                let cell = model[&(local.column, local.row)].clone();
+                let _ = row_major.set_cell(local, cell);
+            }
+            assert_eq!(chunk, row_major, "step {step}: insertion order matters");
+
+            let copy = chunk.clone();
+            assert_eq!(copy, chunk, "step {step}: clone");
+            assert_eq!(
+                copy.estimated_decoded_bytes(),
+                full_scan_estimate(&copy),
+                "step {step}: bytes of a clone"
+            );
+            let mut builder = ChunkBuilder::default();
+            for (local, cell) in chunk.iter() {
+                builder.push(local, cell.clone());
+            }
+            let built = builder.finish();
+            assert_eq!(built, chunk, "step {step}: built in order");
+            assert_eq!(built.len(), chunk.len(), "step {step}: built length");
+            assert_eq!(
+                built.estimated_decoded_bytes(),
+                full_scan_estimate(&built),
+                "step {step}: bytes of a built chunk"
+            );
+            match next(20) {
+                0 => chunk = copy,
+                1 => chunk = built,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn builders_refuse_cells_out_of_order() {
+        let first = LocalCellPosition::new(70, 1);
+        for (row, column) in [(70, 1), (69, 1), (5, 1), (4095, 0)] {
+            let pushed = std::panic::catch_unwind(|| {
+                let mut builder = ChunkBuilder::default();
+                builder.push(first, Cell::new(CellValue::Number(1.0)));
+                builder.push(
+                    LocalCellPosition::new(row, column),
+                    Cell::new(CellValue::Number(2.0)),
+                );
+            });
+            assert!(pushed.is_err(), "row {row} of column {column}");
+        }
+    }
+
+    /// The cache budget has to hold the nine chunks around a dense view.
+    #[test]
+    fn decoded_chunks_cost_little_more_than_their_cells() {
+        let bytes_per_cell = |row_step: usize| {
+            let mut chunk = DecodedChunk::default();
+            for row in (0..4096).step_by(row_step) {
+                for column in 0..64 {
+                    let _ = chunk.set_cell(
+                        LocalCellPosition::new(row, column),
+                        Cell::new(CellValue::Number(1.0)),
+                    );
+                }
+            }
+            chunk.estimated_decoded_bytes() / chunk.len()
+        };
+        let dense = bytes_per_cell(1);
+        assert!(dense <= 32, "dense: {dense} bytes per cell");
+        // The worst case: every block holds a single cell.
+        let scattered = bytes_per_cell(64);
+        assert!(scattered <= 128, "scattered: {scattered} bytes per cell");
     }
 
     #[test]

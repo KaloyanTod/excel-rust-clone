@@ -207,7 +207,7 @@ impl VirtualSheet {
                 return Err(SheetError::ChunkNotReady(key));
             };
             for (local, _) in entry.data.iter() {
-                let Ok(id) = self.chunk_shape.global_id(key, *local) else {
+                let Ok(id) = self.chunk_shape.global_id(key, local) else {
                     continue;
                 };
                 if let (Some(row), Some(column)) = (

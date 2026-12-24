@@ -276,12 +276,12 @@ impl VirtualSheet {
             .data
             .iter()
             .filter_map(|(local, _)| {
-                let id = shape.global_id(key, *local).ok()?;
+                let id = shape.global_id(key, local).ok()?;
                 let own = match axis {
                     DimensionAxis::Row => id.row,
                     DimensionAxis::Column => id.column,
                 };
-                (range.contains(own) && map.visible_of(own).is_none()).then_some(*local)
+                (range.contains(own) && map.visible_of(own).is_none()).then_some(local)
             })
             .collect::<Vec<_>>();
         if doomed.is_empty() {

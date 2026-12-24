@@ -27,8 +27,8 @@ pub use cell::{
     format_general_number,
 };
 pub use chunk::{
-    CellRegion, ChunkKey, ChunkShape, ChunkSummary, DEFAULT_CHUNK_COLUMNS, DEFAULT_CHUNK_ROWS,
-    DecodedChunk, LocalCellPosition,
+    CellRegion, ChunkBuilder, ChunkKey, ChunkShape, ChunkSummary, DEFAULT_CHUNK_COLUMNS,
+    DEFAULT_CHUNK_ROWS, DecodedChunk, LocalCellPosition,
 };
 pub use dimensions::{
     AxisDimensions, DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, DimensionAxis, SheetDimensions,

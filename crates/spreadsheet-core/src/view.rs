@@ -564,7 +564,7 @@ mod tests {
                                     if let ViewChunk::Data(data) = chunk {
                                         for (local, cell) in data.iter() {
                                             let id = shape
-                                                .global_id(*key, *local)
+                                                .global_id(*key, local)
                                                 .expect("inside the shape");
                                             delivered.insert(id, cell.clone());
                                         }
