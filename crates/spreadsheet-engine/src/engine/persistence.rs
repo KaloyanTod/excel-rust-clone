@@ -81,6 +81,9 @@ impl Engine {
                     .complete_load(request_id, view_epoch, batch.chunks);
                 self.loads_completed = self.loads_completed.wrapping_add(1);
                 self.load_backoff.reset();
+                if self.sheet.has_unrequested_loads() {
+                    self.plan_view();
+                }
                 self.sync_view();
                 self.process_queue();
             }
@@ -114,12 +117,11 @@ impl Engine {
                 tracing::error!(%error, request_id, "chunk writeback failed");
                 if matches!(self.close, CloseStage::Saving(_) | CloseStage::Flushing(_)) {
                     self.sheet.cancel_closing();
-                    self.close = CloseStage::Open;
-                    self.close_requested = false;
                     self.status = format!(
                         "Close canceled: could not save ({error}); retrying in {:.1}s",
                         delay.as_secs_f32()
                     );
+                    self.resume_after_failed_close();
                 } else {
                     self.status = format!(
                         "Could not save ({error}); retrying in {:.1}s",
@@ -142,11 +144,19 @@ impl Engine {
             Err(error) => {
                 tracing::error!(%error, "workbook flush failed");
                 self.sheet.restore_after_flush_failure();
-                self.close = CloseStage::Open;
-                self.close_requested = false;
                 self.status = format!("Close canceled: {error}");
+                self.resume_after_failed_close();
             }
         }
+    }
+
+    /// Accepts edits again. Nothing is planned or sent to the screen while
+    /// closing, so chunks it scrolled to or that loaded meanwhile are due now.
+    fn resume_after_failed_close(&mut self) {
+        self.close = CloseStage::Open;
+        self.close_requested = false;
+        self.plan_view();
+        self.sync_view();
     }
 
     pub(super) fn observe_changes(&mut self, now: Instant) {

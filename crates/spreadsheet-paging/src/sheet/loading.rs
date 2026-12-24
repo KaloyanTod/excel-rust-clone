@@ -192,6 +192,23 @@ impl VirtualSheet {
         }
     }
 
+    /// Returns whether a visible or pinned chunk still has to load but no read
+    /// covers it, because [`Self::plan_region`] ran into the read limits. The
+    /// owner must plan again when a read completes, or it never loads.
+    ///
+    /// Prefetched chunks do not count: they can be evicted, so planning again
+    /// for them could request the same chunks forever. Visible and pinned
+    /// chunks stay once loaded, so planning again for them ends.
+    #[must_use]
+    pub fn has_unrequested_loads(&self) -> bool {
+        let required = self.pinned_keys.iter().chain(self.interaction_pins.keys());
+        self.keys_requiring_load(required.copied())
+            .iter()
+            .any(|key| {
+                !self.in_flight_reads.contains_key(key) && !self.deferred_reads.contains(key)
+            })
+    }
+
     /// Returns whether failed reads are waiting for a retry.
     #[must_use]
     pub fn has_deferred_loads(&self) -> bool {

@@ -1,13 +1,14 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use spreadsheet_core::{
-    Cell, CellId, CellPosition, CellRegion, CellValue, ChunkKey, Coverage, DecodedChunk,
-    DimensionAxis, EngineCommand, EngineEvent, LoadedChunk, LocalCellPosition, Selection,
-    SheetView, ViewChunk,
+    Cell, CellId, CellPosition, CellRegion, CellValue, ChunkKey, ChunkShape, Coverage,
+    DecodedChunk, DimensionAxis, EngineCommand, EngineEvent, LoadedChunk, LocalCellPosition,
+    Selection, SheetView, ViewChunk,
 };
+use spreadsheet_paging::CacheConfig;
 use spreadsheet_storage::{
-    LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageEvent, StoragePort,
-    StorageSubmitError,
+    LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
+    StorageEvent, StoragePort, StorageSubmitError, WriteResult,
 };
 
 use crate::{Engine, EngineConfig};
@@ -40,11 +41,20 @@ impl Recorder {
                 _ => None,
             })
     }
+
+    /// Everything submitted since the last call, oldest first.
+    fn take(&self) -> Vec<StorageCommand> {
+        std::mem::take(&mut *self.commands.borrow_mut())
+    }
 }
 
 fn open(allocated: &[ChunkKey]) -> (Engine, Recorder) {
+    open_with(allocated, EngineConfig::default())
+}
+
+fn open_with(allocated: &[ChunkKey], config: EngineConfig) -> (Engine, Recorder) {
     let recorder = Recorder::default();
-    let mut engine = Engine::new(Box::new(recorder.clone()), EngineConfig::default());
+    let mut engine = Engine::new(Box::new(recorder.clone()), config);
     engine.handle_storage_event(
         StorageEvent::Opened(Box::new(OpenResult {
             result: Ok(OpenedWorkbook {
@@ -365,4 +375,236 @@ fn selection_totals_load_what_they_need_then_complete() {
         })
         .expect("updated");
     assert_eq!(stats.totals.sum, 13.0);
+}
+
+/// The first cell of the chunk in row block `block`.
+fn top_of(block: u64) -> CellPosition {
+    at(block * u64::from(ChunkShape::default().rows), 0)
+}
+
+fn sent(events: &[EngineEvent], key: ChunkKey) -> bool {
+    events.iter().any(|event| {
+        matches!(event, EngineEvent::View { chunks, .. } if chunks.iter().any(|(sent, _)| *sent == key))
+    })
+}
+
+/// Plays storage for up to 50 rounds: loads return a chunk with one number,
+/// writes, flushes and the shutdown succeed. Returns every chunk requested;
+/// an engine that never goes idle requests some of them again and again.
+fn run_storage(engine: &mut Engine, recorder: &Recorder) -> Vec<ChunkKey> {
+    let mut requested = Vec::new();
+    for _ in 0..50 {
+        let now = Instant::now();
+        let _ = engine.poll(now);
+        let commands = recorder.take();
+        if commands.is_empty() {
+            break;
+        }
+        for command in commands {
+            let event = match command {
+                StorageCommand::LoadChunks {
+                    request_id,
+                    view_epoch,
+                    keys,
+                } => {
+                    requested.extend(&keys);
+                    let chunks = keys
+                        .into_iter()
+                        .map(|key| LoadedChunk {
+                            key,
+                            data: Some(Arc::new(chunk_with(&[((0, 0), 1.0)]))),
+                        })
+                        .collect();
+                    StorageEvent::ChunksLoaded(LoadResult {
+                        request_id,
+                        view_epoch,
+                        result: Ok(LoadedBatch {
+                            chunks,
+                            unreadable: Vec::new(),
+                        }),
+                    })
+                }
+                StorageCommand::WriteChunks { request_id, .. } => written(request_id, Ok(())),
+                StorageCommand::Flush { flush_id } => StorageEvent::Flushed {
+                    flush_id,
+                    result: Ok(()),
+                },
+                StorageCommand::Shutdown => StorageEvent::WorkerStopped,
+                StorageCommand::Open { .. } => continue,
+            };
+            engine.handle_storage_event(event, now);
+        }
+    }
+    requested
+}
+
+fn written(request_id: u64, result: Result<(), StorageError>) -> StorageEvent {
+    StorageEvent::ChunksWritten(WriteResult {
+        request_id,
+        chunks: Vec::new(),
+        metadata_generation: None,
+        result,
+    })
+}
+
+/// A cache that can keep only the chunks it must.
+fn tiny_cache(prefetch_chunk_margin: u32) -> EngineConfig {
+    EngineConfig {
+        cache: CacheConfig {
+            max_estimated_decoded_bytes: 1,
+            prefetch_chunk_margin,
+        },
+        ..EngineConfig::default()
+    }
+}
+
+#[test]
+fn the_view_left_after_quick_scrolling_loads_once_reads_free_up() {
+    let blocks = [0, 10, 20, 30, 40, 50];
+    let (mut engine, recorder) = open(&blocks.map(|block| ChunkKey::new(block, 0)));
+    for block in blocks {
+        view(&mut engine, top_of(block), Selection::single(top_of(block)));
+    }
+    let _ = engine.take_events();
+
+    let parked = ChunkKey::new(50, 0);
+    let requested = run_storage(&mut engine, &recorder);
+    assert!(requested.contains(&parked), "requested only {requested:?}");
+    assert!(sent(&engine.take_events(), parked));
+}
+
+#[test]
+fn an_edit_made_while_reads_are_saturated_applies_and_lets_close_finish() {
+    let blocks = [0, 10, 20, 30, 40];
+    let (mut engine, recorder) = open(&blocks.map(|block| ChunkKey::new(block, 0)));
+    for block in &blocks[..4] {
+        view(
+            &mut engine,
+            top_of(*block),
+            Selection::single(top_of(*block)),
+        );
+    }
+    let edited = top_of(40);
+    engine.handle_command(EngineCommand::Edit {
+        seq: 1,
+        cell: CellId::new(edited.row, edited.column),
+        value: Some(number(7.0)),
+    });
+    engine.handle_command(EngineCommand::Close);
+    assert!(
+        done(&engine.take_events()).is_empty(),
+        "its chunk is unread"
+    );
+
+    let _ = run_storage(&mut engine, &recorder);
+    assert_eq!(done(&engine.take_events()), [1], "{}", engine.status());
+    assert_eq!(engine.sheet().cell(edited), Some(&number(7.0)));
+    assert!(!engine.sheet().has_pending_writeback(), "written");
+    assert!(engine.is_finished(), "flushed and shut down");
+}
+
+#[test]
+fn prefetched_chunks_that_do_not_fit_are_not_requested_forever() {
+    // More neighbours than one batch holds, so the plan is cut short too.
+    let neighbours = (0..21)
+        .flat_map(|row| (0..21).map(move |column| ChunkKey::new(row, column)))
+        .collect::<Vec<_>>();
+    let (mut engine, recorder) = open_with(&neighbours, tiny_cache(10));
+    let columns = u64::from(ChunkShape::default().columns);
+    let parked = at(top_of(10).row, 10 * columns);
+    view(&mut engine, parked, Selection::single(parked));
+
+    let requested = run_storage(&mut engine, &recorder);
+    assert!(requested.contains(&ChunkKey::new(10, 10)));
+    assert!(
+        requested.len() <= neighbours.len(),
+        "{} requests for {} chunks",
+        requested.len(),
+        neighbours.len()
+    );
+}
+
+#[test]
+fn a_view_wider_than_one_batch_loads_each_chunk_once() {
+    let wide = (0..600)
+        .map(|column| ChunkKey::new(0, column))
+        .collect::<Vec<_>>();
+    let (mut engine, recorder) = open_with(&wide, tiny_cache(1));
+    let columns = 600 * u64::from(ChunkShape::default().columns);
+    engine.handle_command(EngineCommand::View {
+        region: Some(CellRegion::new(0, 1, 0, columns).expect("valid")),
+        selection: Selection::single(at(0, 0)),
+    });
+
+    let mut requested = run_storage(&mut engine, &recorder);
+    requested.sort_unstable();
+    assert_eq!(requested.len(), wide.len());
+    assert!(requested == wide, "each chunk once");
+}
+
+#[test]
+fn a_canceled_close_catches_up_on_the_view() {
+    for flush_fails in [false, true] {
+        let (mut engine, recorder) = open(&[ChunkKey::new(0, 0), ChunkKey::new(2, 0)]);
+        view(&mut engine, at(0, 0), Selection::single(at(0, 0)));
+        let far = top_of(100);
+        engine.handle_command(EngineCommand::Edit {
+            seq: 1,
+            cell: CellId::new(far.row, far.column),
+            value: Some(number(1.0)),
+        });
+        engine.handle_command(EngineCommand::Close);
+        let now = Instant::now();
+        let _ = engine.poll(now);
+
+        // While saving, a read completes and the screen scrolls on.
+        load(
+            &mut engine,
+            &recorder,
+            vec![(ChunkKey::new(0, 0), chunk_with(&[((0, 0), 4.0)]))],
+        );
+        engine.handle_command(EngineCommand::View {
+            region: Some(CellRegion::new(0, top_of(3).row, 0, 1).expect("valid")),
+            selection: Selection::single(at(0, 0)),
+        });
+        let _ = engine.take_events();
+
+        let error = || StorageError::Transaction("disk full".to_owned());
+        let write = recorder
+            .take()
+            .into_iter()
+            .find_map(|command| match command {
+                StorageCommand::WriteChunks { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .expect("closing writes");
+        if flush_fails {
+            engine.handle_storage_event(written(write, Ok(())), now);
+            let _ = engine.poll(now);
+            let flush = recorder
+                .take()
+                .into_iter()
+                .find_map(|command| match command {
+                    StorageCommand::Flush { flush_id } => Some(flush_id),
+                    _ => None,
+                });
+            engine.handle_storage_event(
+                StorageEvent::Flushed {
+                    flush_id: flush.expect("flushes once written"),
+                    result: Err(error()),
+                },
+                now,
+            );
+        } else {
+            engine.handle_storage_event(written(write, Err(error())), now);
+        }
+
+        assert!(engine.status().contains("Close canceled"));
+        assert!(
+            sent(&engine.take_events(), ChunkKey::new(0, 0)),
+            "the chunk that loaded meanwhile (flush_fails: {flush_fails})"
+        );
+        let (_, _, keys) = recorder.last_load().expect("the scrolled view is planned");
+        assert_eq!(keys, [ChunkKey::new(2, 0)]);
+    }
 }
