@@ -78,6 +78,10 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets
 ```
 
+GitHub Actions runs them on every push: lints and docs on Linux, tests on Linux and Windows.
+
+Judge opening speed with a release build. In debug builds redb walks the whole file when it opens.
+
 ## Controls
 
 - Click a cell to select it; Shift+click or drag to select a range.
@@ -132,6 +136,11 @@ calculating.
   it is never treated as empty or overwritten, and edits that touch it are refused.
 - Closing freezes edits, writes every dirty generation, issues a durability barrier, and stops the
   worker before the window closes. A failed close-time write cancels the close and keeps the data.
+- If the engine or storage thread dies, the status bar says that changes since the last save were
+  not written, and editing stops. If that happens during a close, the window stays open to show it
+  and closes on the next request.
+- After a crash the workbook reopens without a scan of the file: every commit also saves redb's
+  allocator state (quick repair), which adds a few milliseconds per write.
 
 ## Storage format
 
@@ -146,6 +155,13 @@ A workbook is one redb file with three tables:
   sum (compensated), minimum and maximum. It is written in the same transaction as the chunk and
   read in full when the workbook opens. Version 1 entries (bounds only) still load; their chunks
   are read when a total is needed.
+
+Opening lists the chunks from `chunk_index`, because redb keeps values beside their keys and
+listing `chunks` would read every cell. Only workbooks with chunks that have no index entry yet
+(from before the index existed) are listed the slow way.
+
+In memory a chunk keeps its cells in blocks of 64 rows of one column, about 25 bytes per number in
+a dense chunk. The decoded cache holds 128 MiB; redb's own page cache is limited to 64 MiB.
 
 ## Rows, columns and data bounds
 

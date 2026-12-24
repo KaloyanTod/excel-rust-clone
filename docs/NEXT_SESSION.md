@@ -24,8 +24,13 @@ the [README](../README.md). Together they replace the conversation that produced
 
 ## Where things stand
 
-Branch `claude/cool-gates-82jgds`, pushed. Latest commits:
+Branch `claude/cool-gates-82jgds`, pushed and merged to `main`. Latest work:
 
+- scaling and robustness fixes before stage 4: chunk loads skipped by a saturated plan are requested
+  once reads free up; opening lists chunks from the index; decoded chunks take 25 instead of 58 bytes
+  per dense cell; a dead engine or storage thread is reported and the window can close; holding a
+  scrollbar thumb at the end of its track keeps scrolling; spilled text stays visible when its column
+  scrolls away; CI.
 - restructure: dead code removed (`8967713`); the paged sheet moved out of core into
   `spreadsheet-paging` (`e2eacaa`); engine, codec and desktop app split into modules by concern
   (`fa688e4`, `8bc4151`, `9a88d61`, `d9c3fdc`); docs.
@@ -35,7 +40,8 @@ Branch `claude/cool-gates-82jgds`, pushed. Latest commits:
   chunk index (`dea771b`); selection totals in the status bar (`d8dcb05`).
 - `04a59d0` stage 1: permanent row/column IDs, data bounds, Excel-style insert/delete.
 
-205 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean.
+238 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean. CI
+(`.github/workflows/ci.yml`) runs the same commands on every push.
 
 ### Crates
 
@@ -121,8 +127,17 @@ shows `#CYCLE!`; a filled-down column of formulas stores as runs.
 
 5. External data sources and streaming imports written directly in chunk format.
 
-Also pending: real scrollbars sized to the used range, compaction of fragmented row/column maps,
-whole-row and whole-column selection from the headers.
+Also pending:
+
+- jump navigation (a Go To box, Ctrl+Arrow, Page Up/Down) and scrollbars sized to the used range:
+  far rows can only be reached by scrolling;
+- paste and a basic CSV import: typing is the only way to get data in, and formulas need data;
+- compaction of fragmented row/column maps;
+- whole-row and whole-column selection from the headers.
+
+Known problem, not fixed: selecting part of the rows of more than 64 chunks (over 4096 columns wide)
+whose cells do not fit the cache makes `refresh_selection_stats` load and evict the same chunks
+without end.
 
 ## How to work
 
@@ -206,6 +221,18 @@ DISPLAY=:99 EXCEL_RUST_WORKBOOK=/tmp/w.redb target/debug/desktop-app &
 
 ## Pitfalls met so far
 
+- Re-plan loads only for chunks that are visible or pinned (`has_unrequested_loads`). Those stay
+  once loaded. Prefetched chunks can be evicted, so re-planning for them never ends.
+- Whoever pins a chunk must also call `plan_view`; a pin alone requests nothing.
+- `DecodedChunk::iter` runs in column, then row order. The codec and `ChunkTotals::of` rely on it.
+  `ChunkBuilder` panics on cells out of order, so validate input before pushing.
+- Every redb write goes through `RedbBackend::begin_write`. A commit without quick repair makes the
+  next open after a crash scan the whole file.
+- A worker that panics must drop the database while unwinding; dropping it later lets redb commit
+  state the panic interrupted.
+- On Windows the app can be tested off-screen: move the window to x = -6000 with `SetWindowPos`, post
+  key messages to its handle, and capture it with `PrintWindow(…, 2)`. Posted mouse input does not
+  work there, so test mouse behaviour headlessly (`Track` in `app/scrollbar.rs`).
 - The app takes 3 to 5 seconds to show its window under Xvfb (software Vulkan); wait about 7
   seconds before `xdotool search`.
 - `cargo fmt --all` fails while a crate still declares a module whose file was moved away.

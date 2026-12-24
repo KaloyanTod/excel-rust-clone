@@ -246,6 +246,10 @@ engine thread: the first cell is shown 22 ms after the engine starts; scrolling 
 exact totals after 1.1 ms; applying a batch of events costs the screen thread 7 µs at the median
 and 20 µs at most.
 
+A 100-million-cell workbook (384 dense chunks, about 1.1 GB) opens in about 15 ms with 8 MiB
+resident, and in about 35 ms after a crash. The cost grows with the number of chunks, not cells; a
+billion cells has not been measured. Scrolling over 12 dense chunks reads each of them once.
+
 ## Stage 4 specification (next)
 
 Goal: formulas, as in Excel, that stay correct when the cells they read are not loaded.
