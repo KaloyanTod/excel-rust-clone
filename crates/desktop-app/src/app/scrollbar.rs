@@ -1,4 +1,5 @@
-//! Scrollbars over an unbounded sheet: the thumb pans by pages and recentres.
+//! Scrollbars over an unbounded sheet: the thumb pans by pages and recentres,
+//! and keeps panning while it is held at an end of its track.
 
 use super::*;
 
@@ -7,6 +8,13 @@ pub(super) const SCROLLBAR_THICKNESS: f32 = 14.0;
 pub(super) const SCROLLBAR_HANDLE_FRACTION: f32 = 0.14;
 
 pub(super) const SCROLLBAR_VIRTUAL_PAGES: f64 = 8.0;
+
+/// Pages panned per second while the thumb is held at an end of its track.
+/// Each further thumb length the pointer is past the end adds as much again.
+pub(super) const SCROLLBAR_HELD_PAGES_PER_SECOND: f64 = 4.0;
+
+/// Longest frame counted while the thumb is held, so a stall is not a jump.
+const LONGEST_HELD_FRAME: f32 = 0.1;
 
 #[derive(Debug, Default)]
 pub(super) struct InfiniteScrollbarState {
@@ -134,6 +142,7 @@ pub(super) fn infinite_scrollbar(
     let previous_position = state.position;
     let previous_start = axis.start(track) + state.position * travel;
     let previous_handle = axis.handle_rect(track, previous_start, handle_length);
+    let mut held_delta = 0.0;
     if pointer_down
         && travel > 0.0
         && let Some(pointer) = response.interact_pointer_pos()
@@ -146,9 +155,27 @@ pub(super) fn infinite_scrollbar(
                 handle_length * 0.5
             }
         });
-        let next_start =
-            (pointer_coordinate - grab_offset).clamp(axis.start(track), axis.start(track) + travel);
+        let wanted_start = pointer_coordinate - grab_offset;
+        let next_start = wanted_start.clamp(axis.start(track), axis.start(track) + travel);
         state.position = ((next_start - axis.start(track)) / travel).clamp(0.0, 1.0);
+
+        // The sheet goes on where the track ends, so the thumb must not feel
+        // like the end of the sheet.
+        let direction = if state.position >= 1.0 {
+            1.0
+        } else if state.position <= 0.0 && !at_start {
+            -1.0
+        } else {
+            0.0
+        };
+        if direction != 0.0 {
+            let past_end = (wanted_start - next_start).abs() / handle_length;
+            let seconds = ui.input(|input| input.stable_dt.min(LONGEST_HELD_FRAME));
+            held_delta = direction
+                * SCROLLBAR_HELD_PAGES_PER_SECOND
+                * f64::from((1.0 + past_end) * seconds * viewport_extent.max(0.0));
+            ui.ctx().request_repaint();
+        }
     }
 
     let handle_start = axis.start(track) + state.position * travel;
@@ -181,7 +208,7 @@ pub(super) fn infinite_scrollbar(
         });
     }
 
-    scrollbar_pan_delta(state.position - previous_position, viewport_extent)
+    scrollbar_pan_delta(state.position - previous_position, viewport_extent) + held_delta
 }
 
 pub(super) fn scrollbar_pan_delta(position_delta: f32, viewport_extent: f32) -> f64 {
@@ -195,6 +222,148 @@ pub(super) fn scrollbar_pan_delta(position_delta: f32, viewport_extent: f32) -> 
 mod tests {
 
     use super::*;
+
+    const TRACK: egui::Rect = egui::Rect {
+        min: egui::pos2(0.0, 0.0),
+        max: egui::pos2(1_000.0, SCROLLBAR_THICKNESS),
+    };
+    const EXTENT: f32 = 1_000.0;
+
+    /// A horizontal scrollbar driven frame by frame at 60 frames a second.
+    struct Track {
+        context: egui::Context,
+        state: InfiniteScrollbarState,
+        time: f64,
+        /// Distance panned from the first column.
+        panned: f64,
+        repaint_soon: bool,
+    }
+
+    impl Track {
+        fn new() -> Self {
+            let mut track = Self {
+                context: egui::Context::default(),
+                state: InfiniteScrollbarState::default(),
+                time: 0.0,
+                panned: 0.0,
+                repaint_soon: false,
+            };
+            track.frame(vec![]);
+            track
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1_000.0, 600.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (state, panned) = (&mut self.state, &mut self.panned);
+            let output = self.context.run_ui(input, |ui| {
+                let delta = infinite_scrollbar(
+                    ui,
+                    TRACK,
+                    egui::Id::new("track"),
+                    ScrollbarAxis::Horizontal,
+                    state,
+                    *panned <= 0.0,
+                    EXTENT,
+                    true,
+                );
+                *panned = (*panned + delta).max(0.0);
+            });
+            self.repaint_soon = output
+                .viewport_output
+                .values()
+                .any(|viewport| viewport.repaint_delay.is_zero());
+            output.drop_without_applying_deltas();
+        }
+
+        fn frames(&mut self, count: usize) {
+            for _ in 0..count {
+                self.frame(vec![]);
+            }
+        }
+
+        fn button(&mut self, x: f32, pressed: bool) {
+            self.frame(vec![egui::Event::PointerButton {
+                pos: egui::pos2(x, 5.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+
+        fn drag_to(&mut self, x: f32) {
+            self.frame(vec![egui::Event::PointerMoved(egui::pos2(x, 5.0))]);
+        }
+
+        fn grab(&mut self, x: f32) {
+            self.drag_to(x);
+            self.button(x, true);
+        }
+    }
+
+    #[test]
+    fn holding_the_thumb_at_the_end_keeps_scrolling() {
+        let mut track = Track::new();
+        track.grab(70.0);
+        // The thumb is 140 wide, so the pointer reaches the end at 930.
+        track.drag_to(929.0);
+        let at_the_end = track.panned;
+        assert!((at_the_end - 8.0 * f64::from(EXTENT)).abs() < 20.0);
+        track.frames(60);
+        assert_eq!(track.panned, at_the_end, "short of the end it stays put");
+
+        track.drag_to(990.0);
+        track.frames(60);
+        let near = track.panned - at_the_end;
+        assert!(near > f64::from(EXTENT), "one second moved only {near}");
+        assert!(track.repaint_soon, "the next frame must not wait for input");
+
+        let before = track.panned;
+        track.drag_to(1_800.0);
+        track.frames(60);
+        assert!(track.panned - before > near * 2.0, "further out is faster");
+
+        track.button(1_800.0, false);
+        track.frames(5);
+        let released = track.panned;
+        track.frames(60);
+        assert_eq!(track.panned, released);
+        assert!(!track.repaint_soon, "idle must not repaint");
+    }
+
+    #[test]
+    fn holding_the_thumb_at_the_start_scrolls_back_to_the_first_column() {
+        let mut track = Track::new();
+        track.grab(70.0);
+        track.drag_to(1_200.0);
+        track.frames(120);
+        track.button(1_200.0, false);
+        track.frames(2);
+        assert!(track.panned > 12.0 * f64::from(EXTENT));
+
+        track.grab(500.0);
+        track.drag_to(-200.0);
+        track.frames(600);
+        assert_eq!(track.panned, 0.0);
+        track.frames(5);
+        assert!(!track.repaint_soon, "nothing is left to scroll");
+    }
+
+    #[test]
+    fn pressing_the_thumb_without_moving_does_not_scroll() {
+        let mut track = Track::new();
+        track.grab(70.0);
+        track.frames(30);
+        assert_eq!(track.panned, 0.0);
+    }
 
     #[test]
     fn virtual_scrollbar_drag_scales_to_viewport_pages() {

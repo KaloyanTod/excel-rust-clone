@@ -94,8 +94,9 @@ cargo test --workspace --all-targets
 - The formula bar edits the same session-owned buffer as the in-cell editor.
 - Mouse wheel or touchpad gestures pan the logical viewport; Shift maps vertical scrolling to
   horizontal movement.
-- Drag the bottom or right scrollbar thumb to pan. The virtual tracks rebase after each drag so
-  they can navigate the unbounded sheet without imposing a last row or column.
+- Drag the bottom or right scrollbar thumb to pan. Holding the thumb at an end of its track keeps
+  panning, faster the further past the end the pointer is. The tracks recentre after each drag, so
+  they impose no last row or column.
 - Ctrl/Cmd plus wheel and the View menu change spreadsheet zoom without scaling application chrome.
 - Drag row or column separators to resize; Escape restores the size from the start of the drag.
 
