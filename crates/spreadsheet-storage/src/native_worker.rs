@@ -1,6 +1,7 @@
 //! Dedicated native worker that exclusively owns the synchronous redb handle.
 
 use std::{
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
@@ -41,31 +42,29 @@ impl StoragePort for NativeStorage {
 #[derive(Debug)]
 pub struct NativeWorkerHandle {
     sender: Sender<StorageCommand>,
-    worker: Option<JoinHandle<()>>,
+    worker: JoinHandle<()>,
 }
 
 impl NativeWorkerHandle {
     /// Places shutdown behind every already-enqueued command, then joins.
-    pub fn shutdown(mut self) -> Result<(), StorageError> {
+    pub fn shutdown(self) -> Result<(), StorageError> {
         let submitted = self
             .sender
             .send(StorageCommand::Shutdown)
             .map_err(|_| StorageError::WorkerDisconnected);
-        let joined = self.join_inner();
+        let joined = self.join();
         submitted.and(joined)
     }
 
-    /// Joins after shutdown was submitted through another sender.
+    /// Joins after shutdown was submitted through another sender, or after
+    /// every [`NativeStorage`] is gone; either way queued commands finish first.
     ///
-    /// Calling this while the worker is still waiting for commands will block.
-    pub fn join(mut self) -> Result<(), StorageError> {
-        self.join_inner()
-    }
-
-    fn join_inner(&mut self) -> Result<(), StorageError> {
-        let Some(worker) = self.worker.take() else {
-            return Ok(());
-        };
+    /// Calling this while a sender remains and no shutdown was submitted will
+    /// block.
+    pub fn join(self) -> Result<(), StorageError> {
+        let Self { sender, worker } = self;
+        // The worker waits for commands as long as any sender exists.
+        drop(sender);
         worker.join().map_err(|_| StorageError::WorkerDisconnected)
     }
 }
@@ -80,16 +79,13 @@ where
     let (sender, receiver) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("spreadsheet-storage".to_owned())
-        .spawn(move || worker_loop(receiver, on_event))
+        .spawn(move || run_worker(&receiver, &on_event))
         .map_err(|error| StorageError::Open(error.to_string()))?;
     Ok((
         NativeStorage {
             sender: sender.clone(),
         },
-        NativeWorkerHandle {
-            sender,
-            worker: Some(worker),
-        },
+        NativeWorkerHandle { sender, worker },
     ))
 }
 
@@ -109,7 +105,25 @@ where
     Ok((storage, handle))
 }
 
-fn worker_loop<F>(receiver: Receiver<StorageCommand>, on_event: F)
+/// Runs the worker and reports [`StorageEvent::WorkerStopped`] however it ends.
+fn run_worker<F>(receiver: &Receiver<StorageCommand>, on_event: &F)
+where
+    F: Fn(StorageEvent),
+{
+    // `WorkerStopped` means the native database owner has actually released
+    // the handle, so an immediate reopen cannot race the previous owner. The
+    // loop therefore owns the database. After a panic it must be dropped by
+    // the unwind itself: only then does redb leave the file marked for repair
+    // instead of committing state the panic may have interrupted.
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| worker_loop(receiver, on_event)));
+    on_event(StorageEvent::WorkerStopped);
+    if let Err(payload) = outcome {
+        // Joining still reports the failure.
+        panic::resume_unwind(payload);
+    }
+}
+
+fn worker_loop<F>(receiver: &Receiver<StorageCommand>, on_event: &F)
 where
     F: Fn(StorageEvent),
 {
@@ -218,10 +232,6 @@ where
             StorageCommand::Shutdown => break,
         }
     }
-    // `WorkerStopped` means the native database owner has actually released
-    // the handle, so an immediate reopen cannot race the previous owner.
-    drop(backend);
-    on_event(StorageEvent::WorkerStopped);
 }
 
 fn attempted_acknowledgements(snapshots: &[ChunkWriteSnapshot]) -> Vec<ChunkWriteAcknowledgement> {
@@ -250,7 +260,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{spawn_native_worker, spawn_native_worker_for_path};
-    use crate::{StorageCommand, StorageEvent, StoragePort, WorkbookMetadataSnapshot};
+    use crate::{
+        StorageCommand, StorageError, StorageEvent, StoragePort, WorkbookMetadataSnapshot,
+    };
 
     fn metadata() -> WorkbookMetadataSnapshot {
         WorkbookMetadataSnapshot {
@@ -392,5 +404,76 @@ mod tests {
                 .submit(StorageCommand::Flush { flush_id: 6 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_panicking_worker_releases_the_file_reports_stopped_and_fails_its_join() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("workbook.redb");
+        let (events, completions) = mpsc::channel();
+        let (storage, handle) = spawn_native_worker_for_path(&path, move |event| {
+            assert!(
+                !matches!(event, StorageEvent::Flushed { .. }),
+                "injected worker panic"
+            );
+            let _ = events.send(event);
+        })
+        .expect("worker starts");
+        assert!(matches!(
+            completions.recv_timeout(Duration::from_secs(5)),
+            Ok(StorageEvent::Opened(result)) if result.result.is_ok()
+        ));
+        storage
+            .submit(StorageCommand::Flush { flush_id: 1 })
+            .expect("flush submits");
+        let stopped = completions.recv_timeout(Duration::from_secs(5));
+        assert!(
+            matches!(stopped, Ok(StorageEvent::WorkerStopped)),
+            "expected WorkerStopped, got {stopped:?}"
+        );
+
+        // Reopened before joining: the event alone promises the release.
+        let (events, reopened_events) = mpsc::channel();
+        let (_reopened, reopened_handle) = spawn_native_worker_for_path(&path, move |event| {
+            let _ = events.send(event);
+        })
+        .expect("second worker starts");
+        assert!(matches!(
+            reopened_events.recv_timeout(Duration::from_secs(5)),
+            Ok(StorageEvent::Opened(result)) if result.result.is_ok()
+        ));
+        reopened_handle
+            .shutdown()
+            .expect("second worker shuts down");
+        assert_eq!(handle.join(), Err(StorageError::WorkerDisconnected));
+    }
+
+    #[test]
+    fn joining_after_every_port_is_gone_finishes_queued_commands() {
+        let (events, completions) = mpsc::channel();
+        let (storage, handle) = spawn_native_worker(move |event| {
+            let _ = events.send(event);
+        })
+        .expect("worker starts");
+        storage
+            .submit(StorageCommand::Flush { flush_id: 7 })
+            .expect("flush submits");
+        // No shutdown was sent: the engine that owned the port is gone.
+        drop(storage);
+        let (joined_sender, joined) = mpsc::channel();
+        let _ = std::thread::spawn(move || joined_sender.send(handle.join()));
+        assert_eq!(
+            joined.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(())),
+            "the join must not keep the worker waiting for commands"
+        );
+        assert!(matches!(
+            completions.try_recv(),
+            Ok(StorageEvent::Flushed { flush_id: 7, .. })
+        ));
+        assert!(matches!(
+            completions.try_recv(),
+            Ok(StorageEvent::WorkerStopped)
+        ));
     }
 }

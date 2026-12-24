@@ -293,7 +293,13 @@ impl Engine {
                 self.chunks_written(written.request_id, written.result, now);
             }
             StorageEvent::Flushed { flush_id, result } => self.flushed(flush_id, result),
-            StorageEvent::WorkerStopped => self.close = CloseStage::Stopped,
+            StorageEvent::WorkerStopped
+                if matches!(self.close, CloseStage::Stopping | CloseStage::Stopped) =>
+            {
+                self.close = CloseStage::Stopped;
+            }
+            // Nobody asked it to stop, so it died.
+            StorageEvent::WorkerStopped => self.disconnected(),
         }
         self.finish_batch();
     }

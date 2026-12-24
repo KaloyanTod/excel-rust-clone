@@ -1,6 +1,7 @@
 //! Runs an [`Engine`] on its own thread.
 
 use std::{
+    panic::{self, AssertUnwindSafe},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
     time::Instant,
@@ -75,6 +76,10 @@ impl Drop for EngineHandle {
 /// receives every batch of events in order, on the engine thread; the app
 /// forwards them to the screen and wakes it.
 ///
+/// If the engine panics, the screen is told so and still gets
+/// [`CloseState::Stopped`] once the storage worker has finished what was
+/// queued, so the window can always close.
+///
 /// # Errors
 ///
 /// Returns an error if the thread cannot be spawned.
@@ -108,6 +113,64 @@ fn run<S, E>(
     S: FnOnce(StorageEvents) -> Result<StorageStart, StorageError>,
     E: FnMut(Vec<EngineEvent>),
 {
+    let mut join = None;
+    let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+        drive(
+            config,
+            start_storage,
+            sink,
+            receiver,
+            &mut on_events,
+            &mut join,
+        );
+    }))
+    .is_err();
+    // The callback may be what panicked; a second panic must not skip the
+    // steps after it.
+    let mut report = |events| {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| on_events(events)));
+    };
+    let state = |close| {
+        EngineEvent::State(EngineState {
+            close,
+            ..EngineState::default()
+        })
+    };
+    if panicked {
+        tracing::error!("the engine thread panicked");
+        report(vec![
+            EngineEvent::Status(
+                "The workbook engine stopped unexpectedly; changes since the last save were not \
+                 written"
+                    .to_owned(),
+            ),
+            state(CloseState::Stopping),
+        ]);
+    }
+    // The engine and its storage port are gone by now, so a worker that was
+    // never told to shut down finishes its queue and stops. Waiting here and
+    // not in `EngineHandle::join` keeps that off the screen's thread.
+    if let Some(join) = join {
+        join();
+    }
+    if panicked {
+        report(vec![state(CloseState::Stopped)]);
+    }
+}
+
+/// Runs the engine until it is finished. `join` receives the storage worker's
+/// join as soon as the worker exists, so it outlives a panic.
+fn drive<S, E>(
+    config: EngineConfig,
+    start_storage: S,
+    sink: StorageEvents,
+    receiver: Receiver<EngineInput>,
+    on_events: &mut E,
+    join: &mut Option<Box<dyn FnOnce()>>,
+) where
+    S: FnOnce(StorageEvents) -> Result<StorageStart, StorageError>,
+    E: FnMut(Vec<EngineEvent>),
+{
     let start = match start_storage(sink) {
         Ok(start) => start,
         Err(error) => {
@@ -122,9 +185,10 @@ fn run<S, E>(
             return;
         }
     };
+    *join = Some(start.join);
     let mut engine = Engine::new(start.port, config);
     let mut wakeup = engine.poll(Instant::now());
-    flush(&mut engine, &mut on_events);
+    flush(&mut engine, on_events);
     loop {
         let first = match wakeup {
             Some(delay) => match receiver.recv_timeout(delay) {
@@ -146,13 +210,11 @@ fn run<S, E>(
             }
         }
         wakeup = engine.poll(Instant::now());
-        flush(&mut engine, &mut on_events);
+        flush(&mut engine, on_events);
         if engine.is_finished() {
             break;
         }
     }
-    drop(engine);
-    (start.join)();
 }
 
 fn flush<E>(engine: &mut Engine, on_events: &mut E)

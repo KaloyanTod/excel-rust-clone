@@ -384,7 +384,11 @@ impl WorkbookSession {
             return false;
         };
         let text = std::mem::take(&mut self.edit_buffer);
-        if let Some(id) = self.view.cell_id(editing.position) {
+        // The engine may have stopped while the editor was open. It would
+        // never refuse the edit, so the typed value would stay shown.
+        if self.state.accepts_edits
+            && let Some(id) = self.view.cell_id(editing.position)
+        {
             let value = Cell::from_input(&text);
             let seq = self.next_seq();
             self.view.edit(seq, id, value.clone());

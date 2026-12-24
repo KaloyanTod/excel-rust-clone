@@ -10,21 +10,49 @@ use spreadsheet_core::{
     Cell, CellPosition, CellRegion, CellValue, EngineEvent, SheetView, ViewAvailability,
 };
 use spreadsheet_engine::{EngineConfig, EngineHandle, StorageStart, spawn_engine};
-use spreadsheet_session::{EditTarget, WorkbookSession};
-use spreadsheet_storage::spawn_native_worker_for_path;
+use spreadsheet_session::{CloseState, EditTarget, WorkbookSession};
+use spreadsheet_storage::{
+    NativeStorage, StorageCommand, StorageEvent, StoragePort, StorageSubmitError,
+    spawn_native_worker_for_path,
+};
 use tempfile::NamedTempFile;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+struct Hooked<F> {
+    port: NativeStorage,
+    on_submit: F,
+}
+
+impl<F: Fn(&StorageCommand)> StoragePort for Hooked<F> {
+    fn submit(&self, command: StorageCommand) -> Result<(), StorageSubmitError> {
+        (self.on_submit)(&command);
+        self.port.submit(command)
+    }
+}
+
 fn start(path: PathBuf) -> (EngineHandle, Receiver<Vec<EngineEvent>>) {
+    start_with(path, |_| {}, |_| {})
+}
+
+/// Starts both threads. `on_submit` runs on the engine thread before each
+/// storage command, `on_completion` on the storage worker before each
+/// completion; a test makes them panic to kill that thread.
+fn start_with(
+    path: PathBuf,
+    on_submit: impl Fn(&StorageCommand) + Send + 'static,
+    on_completion: impl Fn(&StorageEvent) + Send + 'static,
+) -> (EngineHandle, Receiver<Vec<EngineEvent>>) {
     let (sender, receiver) = mpsc::channel();
     let engine = spawn_engine(
         EngineConfig::default(),
         move |events| {
-            let (port, worker) =
-                spawn_native_worker_for_path(&path, move |event| events.send(event))?;
+            let (port, worker) = spawn_native_worker_for_path(&path, move |event| {
+                on_completion(&event);
+                events.send(event);
+            })?;
             Ok(StorageStart {
-                port: Box::new(port),
+                port: Box::new(Hooked { port, on_submit }),
                 join: Box::new(move || {
                     let _ = worker.join();
                 }),
@@ -133,5 +161,87 @@ fn typed_values_show_at_once_are_saved_and_reopen() {
         "the second close",
         |session| session.ready_to_exit(),
     );
+    engine.join();
+}
+
+#[test]
+fn a_dead_engine_shows_why_refuses_edits_and_closes_on_the_first_request() {
+    let file = NamedTempFile::new().expect("temporary workbook");
+    let b2 = CellPosition::new(1, 1);
+    let b3 = CellPosition::new(2, 1);
+    let (engine, events) = start_with(
+        file.path().to_path_buf(),
+        |command| {
+            assert!(
+                !matches!(command, StorageCommand::WriteChunks { .. }),
+                "injected engine panic"
+            );
+        },
+        |_| {},
+    );
+    let mut session = WorkbookSession::new();
+    session.plan_visible_region(CellRegion::new(0, 20, 0, 10).expect("region"));
+    run_until(
+        &mut session,
+        &engine,
+        &events,
+        "the first chunk",
+        |session| matches!(session.sheet().availability(b2), ViewAvailability::Ready(_)),
+    );
+    session.select(b2);
+    session.begin_edit(EditTarget::Cell, Some("42".to_owned()));
+    assert!(session.commit_edit(true));
+    session.save();
+    session.begin_edit(EditTarget::Cell, Some("typed as it died".to_owned()));
+    run_until(&mut session, &engine, &events, "the stop", |session| {
+        session.close_state() == CloseState::Stopped
+    });
+
+    assert!(session.status().contains("stopped unexpectedly"));
+    assert!(!session.ready_to_exit(), "the user has not asked to close");
+    assert!(session.commit_edit(false), "the open editor closes");
+    assert_eq!(
+        session.sheet().cell(b3),
+        None,
+        "nothing is left to apply the edit, so it must not look applied"
+    );
+    session.begin_edit(EditTarget::Cell, Some("late".to_owned()));
+    assert!(session.editing().is_none());
+
+    session.request_close();
+    assert!(session.ready_to_exit());
+    engine.join();
+}
+
+#[test]
+fn a_worker_that_dies_during_the_closing_save_does_not_block_the_close() {
+    let file = NamedTempFile::new().expect("temporary workbook");
+    let b2 = CellPosition::new(1, 1);
+    let (engine, events) = start_with(
+        file.path().to_path_buf(),
+        |_| {},
+        |event| {
+            assert!(
+                !matches!(event, StorageEvent::ChunksWritten(_)),
+                "injected worker panic"
+            );
+        },
+    );
+    let mut session = WorkbookSession::new();
+    session.plan_visible_region(CellRegion::new(0, 20, 0, 10).expect("region"));
+    run_until(
+        &mut session,
+        &engine,
+        &events,
+        "the first chunk",
+        |session| matches!(session.sheet().availability(b2), ViewAvailability::Ready(_)),
+    );
+    session.select(b2);
+    session.begin_edit(EditTarget::Cell, Some("42".to_owned()));
+    session.request_close();
+    run_until(&mut session, &engine, &events, "the close", |session| {
+        session.ready_to_exit()
+    });
+    assert!(session.status().contains("disconnected"));
     engine.join();
 }
