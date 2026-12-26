@@ -3,10 +3,13 @@
 
 use super::*;
 
+/// Width of the vertical and height of the horizontal scrollbar, in points.
 pub(super) const SCROLLBAR_THICKNESS: f32 = 14.0;
 
+/// The thumb's length as a part of the track.
 pub(super) const SCROLLBAR_HANDLE_FRACTION: f32 = 0.14;
 
+/// Screens panned by moving the thumb along the whole track.
 pub(super) const SCROLLBAR_VIRTUAL_PAGES: f64 = 8.0;
 
 /// Pages panned per second while the thumb is held at an end of its track.
@@ -16,12 +19,15 @@ pub(super) const SCROLLBAR_HELD_PAGES_PER_SECOND: f64 = 4.0;
 /// Longest frame counted while the thumb is held, so a stall is not a jump.
 const LONGEST_HELD_FRAME: f32 = 0.1;
 
+/// One scrollbar between frames. The position is only where the thumb is on
+/// its track, not where the view is on the sheet.
 #[derive(Debug, Default)]
 pub(super) struct InfiniteScrollbarState {
     position: f32,
     grab_offset: Option<f32>,
 }
 
+/// The direction a scrollbar moves in; its methods pick x or y.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ScrollbarAxis {
     Horizontal,
@@ -29,6 +35,7 @@ pub(super) enum ScrollbarAxis {
 }
 
 impl ScrollbarAxis {
+    /// The part of a pointer position that lies along the track.
     fn coordinate(self, position: egui::Pos2) -> f32 {
         match self {
             Self::Horizontal => position.x,
@@ -36,10 +43,12 @@ impl ScrollbarAxis {
         }
     }
 
+    /// Where the track begins.
     fn start(self, rect: egui::Rect) -> f32 {
         self.coordinate(rect.min)
     }
 
+    /// How long the track is.
     fn length(self, rect: egui::Rect) -> f32 {
         match self {
             Self::Horizontal => rect.width(),
@@ -47,6 +56,7 @@ impl ScrollbarAxis {
         }
     }
 
+    /// The rectangle of a thumb that begins at `start` on the track.
     fn handle_rect(self, track: egui::Rect, start: f32, length: f32) -> egui::Rect {
         match self {
             Self::Horizontal => egui::Rect::from_min_max(
@@ -62,6 +72,7 @@ impl ScrollbarAxis {
 }
 
 impl SpreadsheetApp {
+    /// Shows both scrollbars and scrolls the grid by what they report.
     pub(super) fn scrollbars_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -106,6 +117,12 @@ impl SpreadsheetApp {
     }
 }
 
+/// Shows one scrollbar and returns how far to pan, in points.
+///
+/// Moving the thumb pans in proportion, up to [`SCROLLBAR_VIRTUAL_PAGES`]
+/// screens. Holding it at an end keeps panning. On release the thumb returns
+/// to the middle, or to the start when the view is at the first row or
+/// column (`at_start`), so the next drag can go either way.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn infinite_scrollbar(
     ui: &mut egui::Ui,
@@ -215,6 +232,7 @@ pub(super) fn infinite_scrollbar(
     scrollbar_pan_delta(state.position - previous_position, viewport_extent) + held_delta
 }
 
+/// Points to pan for a move of the thumb by `position_delta` of its track.
 pub(super) fn scrollbar_pan_delta(position_delta: f32, viewport_extent: f32) -> f64 {
     if !position_delta.is_finite() || !viewport_extent.is_finite() || viewport_extent <= 0.0 {
         return 0.0;

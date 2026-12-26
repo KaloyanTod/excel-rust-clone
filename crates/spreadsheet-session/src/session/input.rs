@@ -11,13 +11,19 @@ pub enum GridInput {
     Move(i64, i64, bool),
     /// Ctrl+Arrow, and whether to extend the selection.
     Jump(Arrow, bool),
+    /// F2: opens the editor with the cell's content.
     Edit,
     /// Typed text; it replaces the cell's content.
     Replace(String),
+    /// Delete or Backspace: clears the selected cells.
     Clear,
+    /// Ctrl+Z.
     Undo,
+    /// Ctrl+Y or Ctrl+Shift+Z.
     Redo,
+    /// Ctrl++: inserts rows above the selection.
     InsertRows,
+    /// Ctrl+-: deletes the selected rows.
     DeleteRows,
     /// Escape: forgets input that is still waiting.
     Cancel,
@@ -58,6 +64,7 @@ impl WorkbookSession {
         self.waiting.clear();
     }
 
+    /// Carries out one key press.
     fn act_on(&mut self, input: GridInput) {
         match input {
             GridInput::Move(rows, columns, extend) => self.move_selection(rows, columns, extend),
@@ -76,6 +83,7 @@ impl WorkbookSession {
         }
     }
 
+    /// Asks the engine where Ctrl+Arrow goes. [`Self::jumped`] gets the answer.
     fn start_jump(&mut self, arrow: Arrow, extend: bool) {
         if !self.accepts_edits() || !self.view.is_open() {
             return;

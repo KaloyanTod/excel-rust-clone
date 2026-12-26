@@ -3,6 +3,11 @@
 use super::*;
 
 impl SpreadsheetApp {
+    /// The row under the toolbar: the name box, then the formula bar.
+    ///
+    /// The formula bar edits the session's buffer, the same one the in-cell
+    /// editor uses, so both always show the same text. Enter commits, Escape
+    /// cancels, and both give the keyboard back to the grid.
     pub(super) fn formula_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let selection = selection_label(self.session.selection());
@@ -39,6 +44,7 @@ impl SpreadsheetApp {
         });
     }
 
+    /// Everything above the grid: menus, the toolbar and the formula bar.
     pub(super) fn chrome(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -122,6 +128,8 @@ impl SpreadsheetApp {
         ui.separator();
     }
 
+    /// The line under the grid: the last status message, the selection, cache use
+    /// and, on the right, the zoom, the selection's totals and unsaved work.
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
         let totals = self
             .session
@@ -160,6 +168,7 @@ impl SpreadsheetApp {
     }
 }
 
+/// The cell's name, such as `B12`.
 pub(super) fn cell_label(position: CellPosition) -> String {
     column_label(position.column).map_or_else(
         |_| format!("R{}C{}", position.row.saturating_add(1), position.column),
@@ -167,6 +176,7 @@ pub(super) fn cell_label(position: CellPosition) -> String {
     )
 }
 
+/// The name of the selected cell, or of the range as `A1:C9`.
 pub(super) fn selection_label(selection: Selection) -> String {
     let range = selection.range();
     let first = CellPosition::new(range.start_row, range.start_column);

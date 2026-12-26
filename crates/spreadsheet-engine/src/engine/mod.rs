@@ -72,6 +72,10 @@ impl Default for EngineConfig {
     }
 }
 
+/// How far closing has come: `Open`, `Saving` (every change is being written),
+/// `Flushing` (waiting until it is safely on disk), `Stopping` (the storage
+/// worker was told to stop), `Stopped`. A failed write or flush leads back to
+/// `Open`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseStage {
     Open,
@@ -174,6 +178,7 @@ impl Engine {
         &self.sheet
     }
 
+    /// The message the status bar shows.
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
@@ -198,12 +203,14 @@ impl Engine {
         std::mem::take(&mut self.events)
     }
 
+    /// Whether document commands are taken: not while closing or without storage.
     fn accepts_edits(&self) -> bool {
         matches!(self.close, CloseStage::Open)
             && !self.close_requested
             && !self.storage_disconnected
     }
 
+    /// What the screen should know about the engine right now.
     fn state(&self) -> EngineState {
         let stats = self.sheet.cache_stats();
         EngineState {
@@ -323,10 +330,13 @@ impl Engine {
     pub fn poll(&mut self, now: Instant) -> Option<Duration> {
         self.observe_changes(now);
         self.advance_close(now);
+        // Read again what failed, once the delay is over.
         if self.sheet.has_deferred_loads() && !self.load_backoff.is_waiting(now) {
             self.sheet.retry_deferred_loads();
             self.plan_view();
         }
+        // Unsaved chunks cannot leave memory, so a full cache is a reason to write
+        // now; so is Ctrl+S.
         if self.sheet.is_over_budget() && self.sheet.has_submittable_writeback() {
             let _ = self.urgent_since.get_or_insert(now);
         }

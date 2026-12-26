@@ -1,8 +1,13 @@
+//! The program's entry point: logging, the graphics backend and the window.
+//! Everything else is in [`app`].
+
 mod app;
 
 use app::SpreadsheetApp;
 use tracing_subscriber::EnvFilter;
 
+/// Sets up logging (`RUST_LOG`, only the app's own messages by default) and
+/// runs the window until it closes.
 fn main() -> eframe::Result {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("desktop_app=info"));
@@ -42,6 +47,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
 }
 
+/// Leaves the choice of graphics backend to wgpu.
 #[cfg(not(target_os = "windows"))]
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     eframe::egui_wgpu::WgpuConfiguration::default()

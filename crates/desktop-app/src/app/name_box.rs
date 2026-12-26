@@ -5,8 +5,10 @@ use super::*;
 
 use egui::text::{CCursor, CCursorRange};
 
+/// Width and height, in points.
 const NAME_BOX_SIZE: [f32; 2] = [120.0, 24.0];
 
+/// Shown under the box after a name that is no cell.
 const HINT: &str = "Type a cell like B12 or a range like A1:C9";
 
 /// The name box's text while it has the focus.

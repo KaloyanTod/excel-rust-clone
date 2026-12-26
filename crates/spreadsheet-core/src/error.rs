@@ -1,3 +1,5 @@
+//! Errors of the sheet itself. Storage has its own (`StorageError`).
+
 use thiserror::Error;
 
 use crate::{ChunkKey, ChunkShape, DimensionAxis, LocalCellPosition};

@@ -12,6 +12,7 @@ pub(crate) struct Backoff {
 }
 
 impl Backoff {
+    /// No failure yet; the first one waits for `initial`.
     pub(crate) const fn new(initial: Duration, max: Duration) -> Self {
         Self {
             initial,

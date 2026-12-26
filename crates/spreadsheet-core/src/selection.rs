@@ -6,9 +6,13 @@ use crate::{CellPosition, CellRegion, DimensionAxis};
 /// A direction on the sheet, named after its arrow key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrow {
+    /// Towards row 1.
     Up,
+    /// Towards higher rows.
     Down,
+    /// Towards column A.
     Left,
+    /// Towards higher columns.
     Right,
 }
 
@@ -29,6 +33,7 @@ impl Arrow {
     }
 }
 
+/// Largest index a selection can hold; `u64::MAX` is an exclusive end.
 const LAST_CELL_INDEX: u64 = u64::MAX - 1;
 
 /// A rectangle spanned by the active cell and a moving focus corner.
@@ -136,6 +141,7 @@ impl Default for Selection {
     }
 }
 
+/// The two indices, smaller one first.
 const fn ordered(left: u64, right: u64) -> (u64, u64) {
     if left <= right {
         (left, right)
@@ -144,6 +150,7 @@ const fn ordered(left: u64, right: u64) -> (u64, u64) {
     }
 }
 
+/// Pulls both coordinates to valid indices.
 const fn clamp_position(position: CellPosition) -> CellPosition {
     CellPosition {
         row: clamp_index(position.row),
@@ -151,6 +158,7 @@ const fn clamp_position(position: CellPosition) -> CellPosition {
     }
 }
 
+/// Pulls one index to the last valid one.
 const fn clamp_index(index: u64) -> u64 {
     if index > LAST_CELL_INDEX {
         LAST_CELL_INDEX
@@ -159,6 +167,7 @@ const fn clamp_index(index: u64) -> u64 {
     }
 }
 
+/// Moves a position, stopping at the edges.
 const fn offset(position: CellPosition, rows: i64, columns: i64) -> CellPosition {
     CellPosition {
         row: offset_axis(position.row, rows),
@@ -166,6 +175,7 @@ const fn offset(position: CellPosition, rows: i64, columns: i64) -> CellPosition
     }
 }
 
+/// Moves one index, stopping at 0 and at the last valid index.
 const fn offset_axis(index: u64, delta: i64) -> u64 {
     if delta >= 0 {
         clamp_index(index.saturating_add(delta.unsigned_abs()))

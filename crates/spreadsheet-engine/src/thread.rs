@@ -12,6 +12,8 @@ use spreadsheet_storage::{StorageError, StorageEvent, StoragePort};
 
 use crate::{Engine, EngineConfig};
 
+/// What wakes the engine thread. Commands and storage completions share one
+/// channel, so they are handled in the order they arrive.
 enum EngineInput {
     Command(EngineCommand),
     Storage(StorageEvent),
@@ -32,7 +34,9 @@ impl StorageEvents {
 /// A storage port started on the engine thread, and how to wait for its
 /// worker once the engine has shut it down.
 pub struct StorageStart {
+    /// Where the engine sends its storage commands.
     pub port: Box<dyn StoragePort>,
+    /// Waits until the storage worker has stopped.
     pub join: Box<dyn FnOnce()>,
 }
 
@@ -103,6 +107,8 @@ where
     })
 }
 
+/// The engine thread. Runs the engine and, if it panics, still tells the screen
+/// and waits for the storage worker, so that the window can close.
 fn run<S, E>(
     config: EngineConfig,
     start_storage: S,
@@ -219,6 +225,7 @@ fn drive<S, E>(
     }
 }
 
+/// Passes the events of the last batch to the callback, if there are any.
 fn flush<E>(engine: &mut Engine, on_events: &mut E)
 where
     E: FnMut(Vec<EngineEvent>),

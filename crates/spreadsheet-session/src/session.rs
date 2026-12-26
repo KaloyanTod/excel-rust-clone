@@ -24,7 +24,9 @@ pub enum EditTarget {
 /// The cell being edited and the widget editing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditSession {
+    /// The cell being edited.
     pub position: CellPosition,
+    /// Where the text is typed.
     pub target: EditTarget,
 }
 
@@ -111,16 +113,19 @@ impl WorkbookSession {
         &self.view
     }
 
+    /// The selected cell or range.
     #[must_use]
     pub const fn selection(&self) -> Selection {
         self.selection
     }
 
+    /// The cell that typing goes into.
     #[must_use]
     pub const fn active_cell(&self) -> CellPosition {
         self.selection.active()
     }
 
+    /// The edit in progress, if any.
     #[must_use]
     pub const fn editing(&self) -> Option<EditSession> {
         self.editing
@@ -137,6 +142,7 @@ impl WorkbookSession {
         &mut self.edit_buffer
     }
 
+    /// The message for the status bar.
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
@@ -160,11 +166,13 @@ impl WorkbookSession {
         self.pending_edit.is_some() || self.state.waiting
     }
 
+    /// Whether there is something to undo.
     #[must_use]
     pub const fn can_undo(&self) -> bool {
         self.state.can_undo
     }
 
+    /// Whether there is something to redo.
     #[must_use]
     pub const fn can_redo(&self) -> bool {
         self.state.can_redo
@@ -176,6 +184,7 @@ impl WorkbookSession {
         self.state.accepts_edits && !self.close_pending
     }
 
+    /// How far the engine is with closing.
     #[must_use]
     pub const fn close_state(&self) -> CloseState {
         self.state.close
@@ -214,6 +223,8 @@ impl WorkbookSession {
         self.sync_buffer();
     }
 
+    /// Applies one event. The engine is always right about the workbook; only the
+    /// selection and the editor belong to the screen.
     fn apply_event(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::Opened { active } => {
@@ -269,6 +280,7 @@ impl WorkbookSession {
         }
     }
 
+    /// A number for the next document command, for matching its acknowledgement.
     fn next_seq(&mut self) -> CommandSeq {
         self.next_seq += 1;
         self.next_seq
@@ -335,11 +347,13 @@ impl WorkbookSession {
         self.change_selection(selection, Some(reveal));
     }
 
+    /// Selects something else on behalf of the user, who has moved on: waiting keys are dropped.
     fn change_selection(&mut self, selection: Selection, reveal: Option<CellPosition>) {
         self.forget_waiting();
         self.set_selection(selection, reveal);
     }
 
+    /// Commits an open editor, then selects and optionally scrolls to `reveal`.
     fn set_selection(&mut self, selection: Selection, reveal: Option<CellPosition>) {
         if self.state.close != CloseState::Open {
             return;
@@ -363,6 +377,8 @@ impl WorkbookSession {
         self.start_edit(target, replacement);
     }
 
+    /// Opens the editor, or notes the edit in `pending_edit` until the cell's
+    /// content is known.
     fn start_edit(&mut self, target: EditTarget, replacement: Option<String>) {
         if !self.accepts_edits() {
             return;
@@ -396,6 +412,7 @@ impl WorkbookSession {
         }
     }
 
+    /// Opens the editor for an edit that waited, if its cell has arrived.
     fn resume_pending_edit(&mut self) {
         let Some(pending) = &self.pending_edit else {
             return;
@@ -514,6 +531,8 @@ impl WorkbookSession {
         self.restructure(DimensionAxis::Column, false);
     }
 
+    /// Asks the engine to insert or delete as many rows or columns as are
+    /// selected. The command names the version of the maps it was made for.
     fn restructure(&mut self, axis: DimensionAxis, insert: bool) {
         if !self.accepts_edits() || !self.view.is_open() {
             return;
@@ -559,6 +578,7 @@ impl WorkbookSession {
         self.resize(DimensionAxis::Column, column, width)
     }
 
+    /// Shows the new size at once and tells the engine.
     fn resize(&mut self, axis: DimensionAxis, index: u64, size: f32) -> bool {
         if !self.accepts_edits() || !self.view.is_open() {
             return false;
@@ -574,6 +594,7 @@ impl WorkbookSession {
         true
     }
 
+    /// Shows the active cell's content in the formula bar unless it is being edited.
     fn sync_buffer(&mut self) {
         if self.editing.is_none() {
             self.edit_buffer = match self.view.availability(self.selection.active()) {

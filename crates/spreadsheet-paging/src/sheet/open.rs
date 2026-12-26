@@ -15,6 +15,7 @@ impl VirtualSheet {
         Self::with_open_state(cache_config, OpenState::Opening)
     }
 
+    /// An empty sheet with default sizes and unchanged row and column maps.
     pub(super) fn with_open_state(cache_config: CacheConfig, open_state: OpenState) -> Self {
         Self {
             chunk_shape: ChunkShape::default(),

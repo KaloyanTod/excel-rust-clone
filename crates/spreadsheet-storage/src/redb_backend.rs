@@ -24,6 +24,7 @@ use crate::{
 /// small. Write batches larger than half of it reach the file before commit.
 const PAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// The only key of the metadata table.
 const WORKBOOK_METADATA_KEY: &str = "workbook";
 
 /// Stable workbook metadata table. No redb type is exposed outside this module.
@@ -33,11 +34,14 @@ const CHUNKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chunks");
 /// Bounds of each stored chunk, written in the same transaction as the chunk.
 const CHUNK_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("chunk_index");
 
+/// An open workbook file. All calls block, so only the storage worker makes
+/// them.
 pub(crate) struct RedbBackend {
     database: Database,
 }
 
 impl RedbBackend {
+    /// Opens the file, or creates it if it does not exist.
     pub(crate) fn open(path: &Path) -> Result<Self, StorageError> {
         let database = Database::builder()
             .set_cache_size(PAGE_CACHE_BYTES)
@@ -46,12 +50,15 @@ impl RedbBackend {
         Self::from_database(database)
     }
 
+    /// Takes over an open database and makes sure its tables exist.
     fn from_database(database: Database) -> Result<Self, StorageError> {
         let backend = Self { database };
         backend.initialize_tables()?;
         Ok(backend)
     }
 
+    /// Reads what the sheet must know before any cell is loaded: the metadata,
+    /// which chunks exist, and their bounds and totals.
     pub(crate) fn open_workbook(&self) -> Result<OpenedWorkbook, StorageError> {
         let read = self
             .database
@@ -211,12 +218,17 @@ impl RedbBackend {
         Ok(batch)
     }
 
+    /// Writes a batch in one transaction: chunks, their index entries and the
+    /// metadata all become visible together or not at all. An empty chunk is
+    /// deleted.
     pub(crate) fn write_chunks(
         &self,
         snapshots: &[ChunkWriteSnapshot],
         metadata: Option<&WorkbookMetadataSnapshot>,
         shape: ChunkShape,
     ) -> Result<Vec<ChunkWriteAcknowledgement>, StorageError> {
+        // Encode everything before the transaction begins, so that a chunk that
+        // cannot be encoded leaves the file untouched.
         let encode_started = Instant::now();
         let mut seen = HashSet::with_capacity(snapshots.len());
         let mut prepared = Vec::with_capacity(snapshots.len());
@@ -340,6 +352,7 @@ impl RedbBackend {
         Ok(write)
     }
 
+    /// Creates missing tables, so that later reads can rely on them.
     fn initialize_tables(&self) -> Result<(), StorageError> {
         let write = self.begin_write()?;
         {
@@ -385,6 +398,7 @@ fn chunk_keys(
     Ok(keys)
 }
 
+/// Refuses keys no cell could have.
 fn validate_chunk_key(key: ChunkKey, shape: ChunkShape) -> Result<(), String> {
     let maximum = shape.maximum_key();
     if key.row_block <= maximum.row_block && key.column_block <= maximum.column_block {

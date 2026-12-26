@@ -25,8 +25,12 @@ pub const RESIZE_HIT_TOLERANCE: f32 = 4.0;
 /// Last visible row and column index. Both axes share the same limit.
 const LAST_CELL_INDEX: u64 = spreadsheet_core::SHEET_ROWS - 1;
 const _: () = assert!(spreadsheet_core::SHEET_ROWS == spreadsheet_core::SHEET_COLUMNS);
+/// Rows or columns one scroll step walks one by one. Longer ways are estimated
+/// from the current size, so a huge jump cannot freeze the window.
 const AXIS_WALK_LIMIT: usize = 4_096;
+/// Most rows or columns laid out, however small they are.
 const LAYOUT_CELL_LIMIT: usize = 65_536;
+/// Most rows or columns laid out before the first visible one.
 const MAX_LEADING_OVERSCAN: u32 = 4_096;
 
 /// A viewport origin anchored inside one logical cell.
@@ -140,6 +144,7 @@ impl AxisCellLayout {
         self.screen_start + self.size
     }
 
+    /// Whether the coordinate falls on this row or column.
     fn contains(self, coordinate: f32) -> bool {
         coordinate >= self.screen_start && coordinate < self.screen_end()
     }
@@ -209,6 +214,7 @@ impl fmt::Display for ColumnLabelError {
 
 impl std::error::Error for ColumnLabelError {}
 
+/// Selects rows or columns, so both share one implementation.
 #[derive(Clone, Copy)]
 enum Axis {
     Row,
@@ -216,6 +222,7 @@ enum Axis {
 }
 
 impl Axis {
+    /// The height or width at `index`; `None` if the sheet reports nonsense.
     fn size(self, sheet: &dyn SheetView, index: u64) -> Option<f32> {
         let size = match self {
             Self::Row => sheet.row_height(index),
@@ -470,6 +477,8 @@ pub fn column_label(column: u64) -> Result<String, ColumnLabelError> {
     Ok(reversed.into_iter().map(char::from).collect())
 }
 
+/// Lays out the rows or columns that fill `body_extent`, beginning with the one
+/// at the viewport's edge, plus `overscan` more on each side.
 fn visible_axis_layout(
     sheet: &dyn SheetView,
     axis: Axis,
@@ -538,6 +547,7 @@ fn visible_axis_layout(
     cells
 }
 
+/// First index and one past the last index of a layout.
 fn region_axis(cells: &[AxisCellLayout], fallback: u64) -> (u64, u64) {
     let Some(first) = cells.first() else {
         let boundary = fallback.min(LAST_CELL_INDEX);
@@ -547,12 +557,14 @@ fn region_axis(cells: &[AxisCellLayout], fallback: u64) -> (u64, u64) {
     (first.index, last.index.saturating_add(1))
 }
 
+/// A separator near the pointer and its distance.
 #[derive(Debug, Clone, Copy)]
 struct ResizeBoundaryHit {
     resized_index: u64,
     distance: f32,
 }
 
+/// The separator closest to `coordinate`, if one is within `tolerance`.
 fn resize_boundary(
     cells: &[AxisCellLayout],
     coordinate: f32,
@@ -568,6 +580,7 @@ fn resize_boundary(
         .min_by(|left, right| left.distance.total_cmp(&right.distance))
 }
 
+/// The same position with the offset inside one row or column.
 fn normalized_axis_copy(
     sheet: &dyn SheetView,
     axis: Axis,
@@ -578,6 +591,9 @@ fn normalized_axis_copy(
     (index, inside)
 }
 
+/// Moves a position by `delta` points. A position is an index plus an offset
+/// into that row or column; walking the real sizes brings the offset back
+/// inside. That keeps scrolling exact at any distance from A1.
 fn pan_axis(sheet: &dyn SheetView, axis: Axis, index: &mut u64, inside: &mut f64, delta: f64) {
     *index = (*index).min(LAST_CELL_INDEX);
     if !inside.is_finite() {
@@ -631,6 +647,8 @@ fn pan_axis(sheet: &dyn SheetView, axis: Axis, index: &mut u64, inside: &mut f64
     fast_normalize_axis(sheet, axis, index, inside);
 }
 
+/// Continues a walk that was too long: jumps as if all rows or columns had the
+/// current size, then walks the rest.
 fn fast_normalize_axis(sheet: &dyn SheetView, axis: Axis, index: &mut u64, inside: &mut f64) {
     let Some(step) = axis.size(sheet, axis_index(*index)).map(f64::from) else {
         *inside = 0.0;
@@ -674,6 +692,9 @@ fn fast_normalize_axis(sheet: &dyn SheetView, axis: Axis, index: &mut u64, insid
     *inside = inside.clamp(0.0, maximum_inside(size));
 }
 
+/// Moves the origin so that `target` is fully visible: at the near edge when
+/// scrolling back, at the far edge when scrolling on, and not at all if it
+/// already is.
 #[allow(clippy::too_many_arguments)]
 fn ensure_axis_visible(
     sheet: &dyn SheetView,
@@ -716,6 +737,8 @@ fn ensure_axis_visible(
     *inside = aligned_inside;
 }
 
+/// The origin that puts the end of `target` at the far edge, found by walking
+/// back until the body is full.
 fn align_target_trailing_edge(
     sheet: &dyn SheetView,
     axis: Axis,
@@ -740,14 +763,17 @@ fn align_target_trailing_edge(
     (target, (target_size - extent).max(0.0))
 }
 
+/// Keeps an index on the sheet.
 fn axis_index(index: u64) -> u64 {
     index.min(LAST_CELL_INDEX)
 }
 
+/// The largest offset that is still inside a row or column of this size.
 fn maximum_inside(size: f64) -> f64 {
     (size - (size.abs() * f64::EPSILON).max(f64::EPSILON)).max(0.0)
 }
 
+/// A length to calculate with; nonsense becomes 0.
 fn finite_non_negative(value: f32) -> f32 {
     if value.is_finite() {
         value.max(0.0)
@@ -756,6 +782,7 @@ fn finite_non_negative(value: f32) -> f32 {
     }
 }
 
+/// Converts without producing infinity or NaN.
 fn finite_f64_to_f32(value: f64) -> f32 {
     if value.is_nan() {
         0.0
@@ -768,6 +795,7 @@ fn finite_f64_to_f32(value: f64) -> f32 {
     }
 }
 
+/// Converts to an index, staying in range.
 fn f64_to_u64_saturating(value: f64) -> u64 {
     if !value.is_finite() || value >= u64::MAX as f64 {
         u64::MAX

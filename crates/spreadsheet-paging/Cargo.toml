@@ -9,5 +9,5 @@ rust-version = "1.97"
 lru = "0.18.1"
 spreadsheet-core = { path = "../spreadsheet-core" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

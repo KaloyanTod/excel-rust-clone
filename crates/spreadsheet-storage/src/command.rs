@@ -21,21 +21,33 @@ pub type FlushId = u64;
 #[derive(Debug, Clone)]
 pub enum StorageCommand {
     /// Opens or creates the workbook at `path` and reconstructs its directory.
-    Open { path: PathBuf },
+    Open {
+        /// The file to open or create.
+        path: PathBuf,
+    },
     /// Loads a deduplicated batch of allocated chunks.
     LoadChunks {
+        /// Number the answer will carry.
         request_id: RequestId,
+        /// The view the request was made for; returned with the answer.
         view_epoch: u64,
+        /// Chunks to read.
         keys: Vec<ChunkKey>,
     },
     /// Atomically writes/deletes chunk snapshots and optional matching metadata.
     WriteChunks {
+        /// Number the answer will carry.
         request_id: RequestId,
+        /// Chunks to write; empty ones are deleted.
         chunks: Vec<ChunkWriteSnapshot>,
+        /// Metadata to write in the same transaction.
         metadata: Option<WorkbookMetadataSnapshot>,
     },
     /// Completes only after all earlier commands have finished durably.
-    Flush { flush_id: FlushId },
+    Flush {
+        /// Number the answer will carry.
+        flush_id: FlushId,
+    },
     /// Stops the worker after all commands ahead of this one have completed.
     Shutdown,
 }
@@ -52,7 +64,9 @@ pub enum StorageEvent {
     ChunksWritten(WriteResult),
     /// Completion of [`StorageCommand::Flush`].
     Flushed {
+        /// The number of the flush.
         flush_id: FlushId,
+        /// Whether everything is safely on disk.
         result: Result<(), StorageError>,
     },
     /// Final event emitted before a worker thread exits.
@@ -84,7 +98,9 @@ pub struct OpenResult {
 /// One requested chunk whose persisted bytes could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableChunk {
+    /// Which chunk.
     pub key: ChunkKey,
+    /// What is wrong with it.
     pub error: StorageError,
 }
 
@@ -104,15 +120,20 @@ pub struct LoadedBatch {
 /// not start) and is worth retrying later.
 #[derive(Debug, Clone)]
 pub struct LoadResult {
+    /// The number of the request.
     pub request_id: RequestId,
+    /// The view the request was made for.
     pub view_epoch: u64,
+    /// What was read.
     pub result: Result<LoadedBatch, StorageError>,
 }
 
 /// Generation attempted by one atomic write command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWriteAcknowledgement {
+    /// Which chunk.
     pub key: ChunkKey,
+    /// The generation that was written.
     pub generation: u64,
     /// Whether the submitted snapshot was empty and therefore deleted.
     pub deleted: bool,
@@ -121,10 +142,12 @@ pub struct ChunkWriteAcknowledgement {
 /// Result of a batched atomic write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteResult {
+    /// The number of the request.
     pub request_id: RequestId,
     /// Attempted generations; they are acknowledgements only when `result` is `Ok`.
     pub chunks: Vec<ChunkWriteAcknowledgement>,
     /// Attempted metadata generation, acknowledged only when `result` is `Ok`.
     pub metadata_generation: Option<u64>,
+    /// Whether the whole batch was written; nothing is written in part.
     pub result: Result<(), StorageError>,
 }

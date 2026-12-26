@@ -34,10 +34,16 @@ use crate::{
     MutationOutcome, PrepareRegionStats, RangeAggregate, ReclaimStep, StructureEdit, WritebackPlan,
 };
 
+/// Most chunks in one read request.
 const MAX_READ_BATCH_KEYS: usize = 256;
+/// Most chunks in one write transaction.
 const MAX_WRITE_BATCH_CHUNKS: usize = 64;
+/// Read requests that may wait at the same time. Without a limit, quick
+/// scrolling would queue reads for places that are long out of view.
 const MAX_IN_FLIGHT_READ_BATCHES: usize = 4;
 
+/// Rows or columns that were deleted but whose cells are still stored. While
+/// `pinned`, undo can bring them back; afterwards the reclaimer clears them.
 #[derive(Debug, Clone)]
 struct Detached {
     axis: DimensionAxis,
@@ -47,6 +53,8 @@ struct Detached {
     cursor: Option<ChunkKey>,
 }
 
+/// Whether the sheet can be used: `Opening` knows nothing yet, `Closing` is
+/// frozen while the last changes are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenState {
     Opening,
@@ -54,6 +62,9 @@ enum OpenState {
     Closing,
 }
 
+/// One chunk in memory. Every change raises `generation`; the entry is unsaved
+/// until storage has confirmed that same generation, so an answer about an
+/// older write cannot mark newer changes as saved.
 #[derive(Debug, Clone)]
 struct CacheEntry {
     data: Arc<DecodedChunk>,
@@ -64,10 +75,12 @@ struct CacheEntry {
 }
 
 impl CacheEntry {
+    /// Wraps a chunk that matches what is on disk.
     fn clean(data: DecodedChunk) -> Self {
         Self::clean_arc(Arc::new(data))
     }
 
+    /// Like [`Self::clean`], for a chunk that is already shared.
     fn clean_arc(data: Arc<DecodedChunk>) -> Self {
         let estimated_bytes = data.estimated_decoded_bytes();
         Self {
@@ -79,11 +92,13 @@ impl CacheEntry {
         }
     }
 
+    /// Whether the chunk has changes that are not confirmed as saved.
     fn is_dirty(&self) -> bool {
         self.generation != self.persisted_generation
     }
 }
 
+/// What a write request contained, to be confirmed or repeated.
 #[derive(Debug)]
 struct PendingWrite {
     chunks: Vec<(ChunkKey, u64)>,
@@ -91,6 +106,8 @@ struct PendingWrite {
     restore_point: Option<CellPosition>,
 }
 
+/// What was unsaved when closing began. If the final flush fails, these chunks
+/// are unsaved again, although each write had been confirmed.
 #[derive(Debug)]
 struct CloseCheckpoint {
     chunks: Vec<ChunkWriteSnapshot>,
@@ -135,6 +152,7 @@ pub struct VirtualSheet {
 }
 
 impl VirtualSheet {
+    /// Rows and columns per chunk in this workbook.
     #[must_use]
     pub const fn chunk_shape(&self) -> ChunkShape {
         self.chunk_shape
@@ -155,22 +173,26 @@ impl VirtualSheet {
         self.locate(position).map(|(key, _)| key)
     }
 
+    /// The chunk and the place in it that store the cell shown at `position`.
     fn locate(&self, position: CellPosition) -> Option<(ChunkKey, LocalCellPosition)> {
         let row = self.rows.id_of(position.row)?;
         let column = self.columns.id_of(position.column)?;
         Some(self.chunk_shape.address(CellId::new(row, column)))
     }
 
+    /// Which chunks are stored, with their bounds and totals.
     #[must_use]
     pub const fn directory(&self) -> &ChunkDirectory {
         &self.directory
     }
 
+    /// Row heights and column widths, by ID.
     #[must_use]
     pub const fn dimensions(&self) -> &SheetDimensions {
         &self.dimensions
     }
 
+    /// Number of filled cells in the whole workbook.
     #[must_use]
     pub const fn populated_cell_count(&self) -> u64 {
         self.populated_cell_count
@@ -261,6 +283,7 @@ impl VirtualSheet {
         bounds
     }
 
+    /// Refuses changes before the workbook is open and while it closes.
     fn ensure_open(&self) -> Result<(), SheetError> {
         match self.open_state {
             OpenState::Open => Ok(()),
@@ -269,6 +292,7 @@ impl VirtualSheet {
         }
     }
 
+    /// Refuses changes to a closed workbook or to a cell off the sheet.
     fn ensure_mutable(&self, position: CellPosition) -> Result<(), SheetError> {
         self.ensure_open()?;
         if position.is_valid() {
@@ -278,6 +302,8 @@ impl VirtualSheet {
         }
     }
 
+    /// Refuses to change a stored chunk that is not loaded: writing it back would
+    /// lose the cells nobody has seen.
     fn ensure_resident_for_mutation(&self, key: ChunkKey) -> Result<(), SheetError> {
         if self.cache.contains(&key) {
             Ok(())
@@ -290,10 +316,12 @@ impl VirtualSheet {
         }
     }
 
+    /// Counts one change of the document.
     fn document_changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Has the metadata written with the next save.
     fn mark_metadata_dirty(&mut self) -> Result<(), SheetError> {
         self.metadata_generation = self
             .metadata_generation
@@ -302,6 +330,7 @@ impl VirtualSheet {
         Ok(())
     }
 
+    /// A number that connects a request with its answer.
     fn allocate_request_id(&mut self) -> RequestId {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1).max(1);
@@ -336,6 +365,7 @@ impl SheetView for VirtualSheet {
     }
 }
 
+/// A rectangle of chunk keys; all four sides are included.
 #[derive(Debug, Clone, Copy)]
 struct ChunkBounds {
     start_row: u64,
@@ -345,6 +375,7 @@ struct ChunkBounds {
 }
 
 impl ChunkBounds {
+    /// Whether the rectangle contains this chunk.
     const fn contains(self, key: ChunkKey) -> bool {
         key.row_block >= self.start_row
             && key.row_block <= self.end_row
@@ -353,6 +384,7 @@ impl ChunkBounds {
     }
 }
 
+/// Lists the keys of a rectangle row by row, up to `limit`.
 fn collect_keys(bounds: ChunkBounds, limit: usize) -> Vec<ChunkKey> {
     let mut keys = Vec::new();
     let mut row = bounds.start_row;

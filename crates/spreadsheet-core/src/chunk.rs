@@ -288,6 +288,7 @@ impl PartialEq for DecodedChunk {
 }
 
 impl DecodedChunk {
+    /// Builds a chunk around finished blocks and counts its cells and bytes.
     fn from_blocks(blocks: BTreeMap<BlockKey, Block>) -> Self {
         let mut chunk = Self {
             blocks,
@@ -444,10 +445,12 @@ impl ChunkBuilder {
 /// The most a standard B-tree map of `blocks` blocks can occupy: its nodes
 /// have room for 11 entries and all but the root hold at least 5.
 const fn map_bytes(blocks: usize) -> usize {
+    /// Bytes of a map node that are not entries.
     const NODE_HEADER: usize = 16;
     blocks.div_ceil(5) * (NODE_HEADER + 11 * size_of::<(BlockKey, Block)>())
 }
 
+/// Heap bytes of a cell's text; other values have none.
 fn text_capacity(cell: &Cell) -> usize {
     match &cell.value {
         CellValue::Text(text) => text.capacity(),
@@ -462,9 +465,13 @@ pub struct ChunkSummary {
     /// Populated cells. Clearing cells lowers it; the rectangle may then be
     /// wider than necessary until the next exact recomputation.
     pub cells: u32,
+    /// First row with a cell, counted from the start of the chunk.
     pub first_row: u32,
+    /// Last row with a cell.
     pub last_row: u32,
+    /// First column with a cell.
     pub first_column: u32,
+    /// Last column with a cell.
     pub last_column: u32,
 }
 

@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// The version written now.
 const METADATA_SCHEMA_VERSION: u32 = 2;
 
 /// Leading field shared by every metadata version.
@@ -48,6 +49,7 @@ struct WorkbookMetadataV2 {
 }
 
 impl WorkbookMetadataV2 {
+    /// Sorts what has no natural order, so equal workbooks give equal bytes.
     fn from_snapshot(metadata: &WorkbookMetadataSnapshot) -> Self {
         let mut row_height_overrides = metadata.row_height_overrides.clone();
         let mut column_width_overrides = metadata.column_width_overrides.clone();
@@ -164,6 +166,7 @@ fn decode_metadata_v1(dto: WorkbookMetadataV1) -> Result<WorkbookMetadataSnapsho
     })
 }
 
+/// Checks every field and rebuilds the snapshot.
 fn decode_metadata_v2(dto: WorkbookMetadataV2) -> Result<WorkbookMetadataSnapshot, StorageError> {
     let chunk_shape = ChunkShape::new(dto.chunk_rows, dto.chunk_columns)
         .map_err(|error| StorageError::CorruptMetadata(error.to_string()))?;
@@ -208,6 +211,7 @@ fn decode_metadata_v2(dto: WorkbookMetadataV2) -> Result<WorkbookMetadataSnapsho
     })
 }
 
+/// Refuses an active cell off the sheet.
 fn validate_position(position: CellPosition) -> Result<(), String> {
     if position.is_valid() {
         Ok(())
@@ -219,6 +223,7 @@ fn validate_position(position: CellPosition) -> Result<(), String> {
     }
 }
 
+/// Refuses sizes that are zero, negative, infinite or NaN.
 fn validate_dimension(name: &str, size: f32) -> Result<(), String> {
     if size.is_finite() && size > 0.0 {
         Ok(())
@@ -229,6 +234,7 @@ fn validate_dimension(name: &str, size: f32) -> Result<(), String> {
     }
 }
 
+/// Checks a row or column map by building it: it must cover the axis exactly and use no ID twice.
 fn validate_layout(
     name: &str,
     limit: u64,
@@ -250,6 +256,7 @@ fn validate_layout(
         .map_err(|error| format!("{name} map: {error}"))
 }
 
+/// Refuses deleted ranges that are empty or reach the end of the ID space.
 fn validate_detached(name: &str, ranges: &[(u64, u64)]) -> Result<Vec<IdRange>, String> {
     ranges
         .iter()
@@ -263,6 +270,7 @@ fn validate_detached(name: &str, ranges: &[(u64, u64)]) -> Result<Vec<IdRange>, 
         .collect()
 }
 
+/// Checks custom sizes and that their IDs ascend without repeating.
 fn validate_overrides(name: &str, overrides: &[(u64, f32)]) -> Result<(), String> {
     let mut previous = None;
     for &(index, size) in overrides {

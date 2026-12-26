@@ -23,7 +23,10 @@ pub const HEADER_FONT_SIZE: f32 = 13.0;
 /// Unzoomed horizontal gap between a cell edge and its text.
 pub const CELL_TEXT_PADDING: f32 = 5.0;
 
+/// Thickness of the selection's border, in points.
 const SELECTION_BORDER_WIDTH: f32 = 2.0;
+/// How far a selection that goes on out of view is drawn past the edge, so
+/// that its border there is not visible.
 const OFFSCREEN_MARGIN: f32 = 8.0;
 
 /// Columns searched left of the view for text that spills into it.
@@ -31,15 +34,25 @@ const OFFSCREEN_MARGIN: f32 = 8.0;
 // limit (one cell lookup per visible row and column) if that ever shows.
 const SPILL_SEARCH_COLUMNS: usize = 64;
 
+/// Background of cells.
 const BODY_COLOR: Color32 = Color32::WHITE;
+/// Background of row and column headers.
 const HEADER_COLOR: Color32 = Color32::from_rgb(241, 243, 246);
+/// Background of headers of selected rows and columns.
 const SELECTED_HEADER_COLOR: Color32 = Color32::from_rgb(214, 232, 255);
+/// Background of the corner between the headers.
 const CORNER_COLOR: Color32 = Color32::from_rgb(227, 230, 235);
+/// Lines between cells.
 const GRID_COLOR: Color32 = Color32::from_rgb(201, 207, 214);
+/// Lines between the headers and the cells.
 const HEADER_BORDER_COLOR: Color32 = Color32::from_rgb(158, 166, 176);
+/// Background of selected cells other than the active one.
 const SELECTION_FILL_COLOR: Color32 = Color32::from_rgb(230, 242, 255);
+/// The selection's border.
 const SELECTION_BORDER_COLOR: Color32 = Color32::from_rgb(31, 107, 209);
+/// Row numbers and column letters.
 const HEADER_TEXT_COLOR: Color32 = Color32::from_rgb(54, 60, 70);
+/// Cell contents.
 const CELL_TEXT_COLOR: Color32 = Color32::from_rgb(28, 32, 38);
 
 /// View state drawn over the cells.
@@ -58,6 +71,8 @@ pub fn cell_font(zoom: f32) -> FontId {
     FontId::proportional(CELL_FONT_SIZE * usable_zoom(zoom))
 }
 
+/// Paints one frame, back to front: backgrounds and lines, header labels, cell
+/// text, and the selection's border on top.
 pub(crate) fn paint_grid(
     painter: &Painter,
     rect: egui::Rect,
@@ -103,6 +118,7 @@ pub(crate) fn paint_grid(
     }
 }
 
+/// What every painting step needs to know about the current frame.
 struct Frame<'a> {
     origin: Vec2,
     pixels_per_point: f32,
@@ -113,6 +129,7 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// An empty mesh in the coordinates of this frame.
     fn mesh(&self) -> MeshBuilder {
         MeshBuilder {
             mesh: Mesh::default(),
@@ -121,6 +138,7 @@ impl Frame<'_> {
         }
     }
 
+    /// The strip with the column letters.
     fn column_headers(&self) -> Rect {
         Rect {
             x: self.body.x,
@@ -130,6 +148,7 @@ impl Frame<'_> {
         }
     }
 
+    /// The strip with the row numbers.
     fn row_headers(&self) -> Rect {
         Rect {
             x: 0.0,
@@ -139,6 +158,7 @@ impl Frame<'_> {
         }
     }
 
+    /// Converts a rectangle of the grid to screen coordinates.
     fn absolute(&self, rect: Rect) -> egui::Rect {
         egui::Rect::from_min_size(
             pos2(rect.x, rect.y) + self.origin,
@@ -146,11 +166,14 @@ impl Frame<'_> {
         )
     }
 
+    /// One physical pixel, in points.
     fn line_width(&self) -> f32 {
         1.0 / self.pixels_per_point
     }
 }
 
+/// Fills cells and headers, highlights the headers of the selection, and tints
+/// a selected range except for its active cell.
 fn paint_backgrounds(
     background: &mut MeshBuilder,
     frame: &Frame<'_>,
@@ -195,6 +218,7 @@ fn paint_backgrounds(
     }
 }
 
+/// Draws the line after every row and column and the two header borders.
 fn paint_grid_lines(background: &mut MeshBuilder, frame: &Frame<'_>) {
     let body = frame.body;
     let viewport = frame.viewport;
@@ -255,6 +279,7 @@ fn paint_grid_lines(background: &mut MeshBuilder, frame: &Frame<'_>) {
     );
 }
 
+/// Writes the column letters and row numbers.
 fn paint_headers(painter: &Painter, frame: &Frame<'_>) {
     let font = FontId::proportional(HEADER_FONT_SIZE);
     let column_painter = painter.with_clip_rect(frame.absolute(frame.column_headers()));
@@ -283,6 +308,7 @@ fn paint_headers(painter: &Painter, frame: &Frame<'_>) {
     }
 }
 
+/// Writes a label into the middle of a header cell.
 fn paint_centered(painter: &Painter, frame: &Frame<'_>, cell: Rect, label: String, font: &FontId) {
     let galley = painter.layout_no_wrap(label, font.clone(), HEADER_TEXT_COLOR);
     let position = pos2(
@@ -296,6 +322,12 @@ fn paint_centered(painter: &Painter, frame: &Frame<'_>, cell: Rect, label: Strin
     );
 }
 
+/// Writes the contents of all visible cells.
+///
+/// Numbers align right and become `###` when they do not fit. Text aligns
+/// left and runs on over empty cells to its right. Booleans and errors are
+/// centered. Text that begins left of the view is looked up as well, because
+/// it may reach into it.
 fn paint_cell_text(
     painter: &Painter,
     frame: &Frame<'_>,
@@ -444,6 +476,7 @@ fn spill_extent(
     right
 }
 
+/// As many `#` as fit, at least one: the number is too wide for its cell.
 fn hash_fill(painter: &Painter, font: &FontId, available: f32) -> std::sync::Arc<egui::Galley> {
     let hash_width = painter
         .layout_no_wrap("#".to_owned(), font.clone(), CELL_TEXT_COLOR)
@@ -454,6 +487,7 @@ fn hash_fill(painter: &Painter, font: &FontId, available: f32) -> std::sync::Arc
     painter.layout_no_wrap("#".repeat(count), font.clone(), CELL_TEXT_COLOR)
 }
 
+/// Draws laid-out text at `x`, centered between top and bottom of its cell.
 fn paint_cell_galley(
     painter: &Painter,
     frame: &Frame<'_>,
@@ -483,6 +517,8 @@ fn range_screen_rect(layout: &VisibleLayout, region: CellRegion) -> Option<Rect>
     })
 }
 
+/// Where a range of rows or columns begins and ends on the screen, or `None` if
+/// it is out of view.
 fn axis_extent(cells: &[AxisCellLayout], start: u64, end: u64) -> Option<(f32, f32)> {
     let first = cells.first()?;
     let last = cells.last()?;
@@ -506,6 +542,8 @@ fn axis_extent(cells: &[AxisCellLayout], start: u64, end: u64) -> Option<(f32, f
     Some((leading, trailing))
 }
 
+/// Collects colored rectangles into one mesh. Edges are rounded to physical
+/// pixels, so lines are equally sharp everywhere.
 struct MeshBuilder {
     mesh: Mesh,
     origin: Vec2,
@@ -513,6 +551,7 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
+    /// Adds a rectangle.
     fn rect(&mut self, rect: Rect, color: Color32) {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
@@ -525,12 +564,14 @@ impl MeshBuilder {
         }
     }
 
+    /// Adds the part of a rectangle that lies inside `clip`.
     fn clipped(&mut self, rect: Rect, clip: Rect, color: Color32) {
         if let Some(rect) = rect.intersection(clip) {
             self.rect(rect, color);
         }
     }
 
+    /// Adds the four sides of a frame drawn just inside `rect`.
     fn border(&mut self, rect: Rect, width: f32, color: Color32, clip: Rect) {
         for edge in [
             Rect {
@@ -553,6 +594,7 @@ impl MeshBuilder {
         }
     }
 
+    /// Rounds a point to the nearest physical pixel.
     fn snap(&self, point: Pos2) -> Pos2 {
         let scale = self.pixels_per_point;
         pos2(
@@ -562,6 +604,7 @@ impl MeshBuilder {
     }
 }
 
+/// A zoom factor to multiply by; nonsense becomes 1.
 fn usable_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() && zoom > 0.0 {
         zoom

@@ -10,12 +10,16 @@ const CHUNK_SCHEMA_V1: u16 = 1;
 /// Column-oriented chunks with a text palette. Written from now on.
 const CHUNK_SCHEMA_VERSION: u16 = 2;
 
+/// Kind tag of a number.
 const KIND_NUMBER: u8 = 0;
 
+/// Kind tag of text.
 const KIND_TEXT: u8 = 1;
 
+/// Kind tag of a boolean.
 const KIND_BOOL: u8 = 2;
 
+/// Kind tag of an error value.
 const KIND_ERROR: u8 = 3;
 
 /// Leading field shared by every chunk version.
@@ -33,6 +37,8 @@ struct PersistedChunkV2 {
     columns: Vec<ColumnSectionV2>,
 }
 
+/// One column of a chunk. `kinds` says for each filled row which of the lists
+/// below holds its value; each list is in row order.
 #[derive(Debug, Serialize, Deserialize)]
 struct ColumnSectionV2 {
     local_column: u32,
@@ -50,12 +56,14 @@ struct ColumnSectionV2 {
     errors: Vec<u8>,
 }
 
+/// Schema 1: every cell with its own position.
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedChunkV1 {
     schema_version: u16,
     cells: Vec<PersistedCellV1>,
 }
 
+/// One cell of schema 1.
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedCellV1 {
     local_row: u32,
@@ -63,6 +71,7 @@ struct PersistedCellV1 {
     value: PersistedCellValueV1,
 }
 
+/// The two kinds of value schema 1 knew.
 #[derive(Debug, Serialize, Deserialize)]
 enum PersistedCellValueV1 {
     Text(String),
@@ -234,6 +243,7 @@ pub fn decode_chunk_with_config(
     }
 }
 
+/// Rebuilds a schema 1 chunk, refusing positions outside the shape and duplicates.
 fn decode_chunk_v1(
     key: ChunkKey,
     shape: ChunkShape,
@@ -280,6 +290,9 @@ fn decode_chunk_v1(
     Ok(chunk)
 }
 
+/// Rebuilds a schema 2 chunk. Everything is checked before it is used: columns
+/// and rows ascend and lie inside the shape, every list has the length its
+/// kinds ask for, and palette indices and error codes exist.
 fn decode_chunk_v2(
     key: ChunkKey,
     shape: ChunkShape,
@@ -402,6 +415,7 @@ fn decode_chunk_v2(
     Ok(chunk.finish())
 }
 
+/// The error for a chunk whose bytes make no sense.
 fn corrupt_chunk(key: ChunkKey, reason: impl Into<String>) -> StorageError {
     StorageError::CorruptChunk {
         key,

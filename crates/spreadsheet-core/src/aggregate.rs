@@ -146,7 +146,9 @@ pub struct RangeTotals {
     pub numbers: u64,
     /// Sum of the number cells.
     pub sum: f64,
+    /// Smallest number, if there is any.
     pub min: Option<f64>,
+    /// Largest number, if there is any.
     pub max: Option<f64>,
 }
 

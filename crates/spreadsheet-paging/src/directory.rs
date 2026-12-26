@@ -17,6 +17,7 @@ pub struct ChunkDirectory {
     chunks: BTreeMap<ChunkKey, DirectoryEntry>,
 }
 
+/// What is known about a stored chunk without loading it.
 #[derive(Debug, Clone, PartialEq)]
 struct DirectoryEntry {
     summary: ChunkSummary,
@@ -24,6 +25,7 @@ struct DirectoryEntry {
 }
 
 impl DirectoryEntry {
+    /// An entry whose totals are not known.
     const fn new(summary: ChunkSummary) -> Self {
         Self {
             summary,

@@ -1,3 +1,6 @@
+//! [`RendererController`]: the visible part of the sheet, its zoom, and which
+//! cell is under the pointer. It combines `geometry` and `paint`.
+
 use std::time::Instant;
 
 use spreadsheet_core::{Cell, CellPosition, CellRegion, SheetView};
@@ -14,8 +17,11 @@ use crate::{
 /// Read-only visible geometry needed for streaming and diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameMetrics {
+    /// The cells laid out, including the extra ones around the edges.
     pub region: CellRegion,
+    /// Number of rows laid out.
     pub rows: usize,
+    /// Number of columns laid out.
     pub columns: usize,
 }
 
@@ -30,6 +36,7 @@ pub struct RendererController {
 }
 
 impl RendererController {
+    /// Starts at A1 with 100% zoom. [`Self::resize`] sets the real size.
     #[must_use]
     pub fn new(sheet: &dyn SheetView) -> Self {
         let viewport = Viewport {
@@ -65,6 +72,7 @@ impl RendererController {
         self.viewport != previous || self.layout.region != previous_region
     }
 
+    /// Scrolls by points; positive values go right and down. Returns whether it moved.
     pub fn pan_by(&mut self, sheet: &dyn SheetView, delta_x: f64, delta_y: f64) -> bool {
         let zoomed = ZoomedSheet::new(sheet, self.zoom);
         let changed = pan_viewport(&zoomed, &mut self.viewport, delta_x, delta_y);
@@ -74,6 +82,7 @@ impl RendererController {
         changed
     }
 
+    /// Scrolls just far enough to show the whole cell. Returns whether it moved.
     pub fn ensure_cell_visible(&mut self, sheet: &dyn SheetView, position: CellPosition) -> bool {
         let zoomed = ZoomedSheet::new(sheet, self.zoom);
         let changed = ensure_cell_visible(&zoomed, &mut self.viewport, &self.layout, position);
@@ -83,6 +92,8 @@ impl RendererController {
         changed
     }
 
+    /// Call after row heights, column widths or the row and column maps changed.
+    /// Returns whether the visible part of the sheet did.
     pub fn sheet_geometry_changed(&mut self, sheet: &dyn SheetView) -> bool {
         let previous_origin = self.viewport.origin;
         let previous_region = self.layout.region;
@@ -118,6 +129,7 @@ impl RendererController {
         true
     }
 
+    /// The zoom factor; 1.0 is 100%.
     #[must_use]
     pub const fn zoom(&self) -> f32 {
         self.zoom
@@ -160,21 +172,25 @@ impl RendererController {
         self.metrics()
     }
 
+    /// The cell at a point of the grid, or `None` over the headers.
     #[must_use]
     pub fn hit_test_cell(&self, x: f32, y: f32) -> Option<CellPosition> {
         hit_test_cell(&self.layout, x, y, &self.viewport)
     }
 
+    /// The row or column whose separator is near a point.
     #[must_use]
     pub fn hit_test_resize_handle(&self, x: f32, y: f32) -> Option<ResizeHandle> {
         hit_test_resize_handle(&self.layout, x, y, &self.viewport)
     }
 
+    /// Where the visible part of a cell is, or `None` if it is out of view.
     #[must_use]
     pub fn visible_cell_rect(&self, position: CellPosition) -> Option<Rect> {
         visible_cell_rect(&self.layout, position, &self.viewport)
     }
 
+    /// The grid without its headers.
     #[must_use]
     pub fn grid_body_rect(&self) -> Rect {
         grid_body_rect(&self.viewport)
@@ -192,6 +208,7 @@ impl RendererController {
         self.viewport.origin.row == 0 && self.viewport.origin.y_inside_row <= 0.0
     }
 
+    /// What the last layout shows.
     #[must_use]
     pub fn metrics(&self) -> FrameMetrics {
         FrameMetrics {
@@ -201,17 +218,20 @@ impl RendererController {
         }
     }
 
+    /// Works out again which rows and columns are visible, and where.
     fn refresh_layout(&mut self, sheet: &dyn SheetView) {
         self.layout = visible_layout(&ZoomedSheet::new(sheet, self.zoom), &self.viewport);
     }
 }
 
+/// The sheet as the geometry sees it: every size multiplied by the zoom.
 struct ZoomedSheet<'a> {
     sheet: &'a dyn SheetView,
     zoom: f32,
 }
 
 impl<'a> ZoomedSheet<'a> {
+    /// Wraps `sheet` for one calculation.
     const fn new(sheet: &'a dyn SheetView, zoom: f32) -> Self {
         Self { sheet, zoom }
     }
@@ -231,6 +251,7 @@ impl SheetView for ZoomedSheet<'_> {
     }
 }
 
+/// A display scale to divide by; nonsense becomes 1.
 fn usable_scale_factor(value: f32) -> f64 {
     if value.is_finite() && value > 0.0 {
         f64::from(value)
@@ -239,6 +260,7 @@ fn usable_scale_factor(value: f32) -> f64 {
     }
 }
 
+/// A length to calculate with; nonsense becomes 0.
 fn finite_non_negative(value: f32) -> f32 {
     if value.is_finite() {
         value.max(0.0)

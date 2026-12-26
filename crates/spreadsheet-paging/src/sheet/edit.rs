@@ -225,6 +225,7 @@ impl VirtualSheet {
         Ok(positions)
     }
 
+    /// Sets the height of the row shown at `row`; returns whether it changed.
     pub fn set_row_height(&mut self, row: u64, size: f32) -> Result<bool, SheetError> {
         self.ensure_open()?;
         let id = self.rows.id_of(row).ok_or(SheetError::CoordinateOverflow)?;
@@ -235,6 +236,7 @@ impl VirtualSheet {
         self.dimensions_changed(changed)
     }
 
+    /// Sets the width of the column shown at `column`; returns whether it changed.
     pub fn set_column_width(&mut self, column: u64, size: f32) -> Result<bool, SheetError> {
         self.ensure_open()?;
         let id = self
@@ -268,6 +270,7 @@ impl VirtualSheet {
         self.dimensions_changed(changed)
     }
 
+    /// Marks the metadata as unsaved if a size changed. Passes `changed` on.
     pub(super) fn dimensions_changed(&mut self, changed: bool) -> Result<bool, SheetError> {
         if changed {
             self.document_changed();

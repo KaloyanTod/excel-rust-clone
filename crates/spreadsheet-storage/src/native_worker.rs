@@ -123,6 +123,8 @@ where
     }
 }
 
+/// Handles commands one after the other until it is told to stop or every
+/// sender is gone. The database lives only here, on this thread.
 fn worker_loop<F>(receiver: &Receiver<StorageCommand>, on_event: &F)
 where
     F: Fn(StorageEvent),
@@ -234,6 +236,7 @@ where
     }
 }
 
+/// What a write tried to save, for reporting its failure.
 fn attempted_acknowledgements(snapshots: &[ChunkWriteSnapshot]) -> Vec<ChunkWriteAcknowledgement> {
     snapshots
         .iter()
@@ -245,6 +248,7 @@ fn attempted_acknowledgements(snapshots: &[ChunkWriteSnapshot]) -> Vec<ChunkWrit
         .collect()
 }
 
+/// The error for commands sent before a successful open.
 fn workbook_not_open() -> StorageError {
     StorageError::Open("workbook is not open".to_owned())
 }

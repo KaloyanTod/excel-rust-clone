@@ -1,3 +1,8 @@
+//! Cell positions, cell values, and how typed text becomes a value.
+//!
+//! [`CellPosition`] is what the user sees and changes when rows move;
+//! [`CellId`] is where a cell is stored and never changes.
+
 use std::fmt;
 
 /// Number of visible rows on a sheet (about 4.6 × 10^18).
@@ -65,6 +70,7 @@ pub struct CellId {
 }
 
 impl CellId {
+    /// Creates an address from a row ID and a column ID.
     #[must_use]
     pub const fn new(row: u64, column: u64) -> Self {
         Self { row, column }

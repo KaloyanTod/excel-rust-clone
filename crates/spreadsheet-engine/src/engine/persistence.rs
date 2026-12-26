@@ -6,6 +6,9 @@ use super::*;
 const RECLAIM_INTERVAL: Duration = Duration::from_millis(16);
 
 impl Engine {
+    /// Installs what storage found, or reports why the workbook cannot open and
+    /// stops the worker. A new workbook gets the configured example cells.
+    /// Commands that arrived before the workbook was open run at the end.
     pub(super) fn workbook_opened(&mut self, result: Result<OpenedWorkbook, StorageError>) {
         let opened = match result {
             Ok(opened) => opened,
@@ -55,6 +58,9 @@ impl Engine {
         self.process_queue();
     }
 
+    /// Stores loaded chunks, sends the visible ones to the screen and lets waiting
+    /// commands go on. A chunk that cannot be decoded is set aside alone; if the
+    /// whole batch failed, it is read again after a delay.
     pub(super) fn chunks_loaded(
         &mut self,
         request_id: RequestId,
@@ -99,6 +105,8 @@ impl Engine {
         }
     }
 
+    /// Marks written changes as saved. After a failure they stay unsaved and are
+    /// written again after a delay, and a close in progress is canceled.
     pub(super) fn chunks_written(
         &mut self,
         request_id: RequestId,
@@ -132,6 +140,8 @@ impl Engine {
         }
     }
 
+    /// The answer to the flush that ends a close. Only now is everything safely on
+    /// disk, so only now may the worker stop.
     pub(super) fn flushed(&mut self, flush_id: FlushId, result: Result<(), StorageError>) {
         if self.close != CloseStage::Flushing(flush_id) {
             return;
@@ -159,6 +169,7 @@ impl Engine {
         self.sync_view();
     }
 
+    /// Notes when the document last changed; [`Self::write_due_at`] counts from it.
     pub(super) fn observe_changes(&mut self, now: Instant) {
         let revision = self.sheet.revision();
         if revision != self.seen_revision {
@@ -168,6 +179,7 @@ impl Engine {
         }
     }
 
+    /// Writes pending changes at the next poll instead of after the quiet time.
     pub(super) fn save(&mut self) {
         if self.sheet.has_pending_writeback() || !self.queue.is_empty() {
             self.save_requested = true;
@@ -177,6 +189,8 @@ impl Engine {
         }
     }
 
+    /// Starts closing once no command is waiting: freezes edits and has every
+    /// change written. [`Self::submit_close_flush_if_ready`] goes on from there.
     pub(super) fn advance_close(&mut self, now: Instant) {
         if !self.close_requested || self.close != CloseStage::Open {
             return;
@@ -213,6 +227,10 @@ impl Engine {
         self.status = "Saving workbook before close...".to_owned();
     }
 
+    /// When to write next, or `None` if there is nothing to write. Changes wait for
+    /// a short pause in editing, but no longer than the maximum delay; saving,
+    /// closing and a full cache skip the wait. After a failure the retry delay
+    /// comes first.
     pub(super) fn write_due_at(&self) -> Option<Instant> {
         if self.storage_disconnected || !self.sheet.has_submittable_writeback() {
             return None;
@@ -235,6 +253,7 @@ impl Engine {
         )
     }
 
+    /// Hands every unsaved change to storage, batch by batch.
     pub(super) fn submit_writeback(&mut self) {
         while let Some(plan) = self.sheet.take_writeback_plan() {
             let request_id = plan.request_id;
@@ -259,6 +278,7 @@ impl Engine {
         }
     }
 
+    /// Asks for the final flush once all writes of a close are acknowledged.
     pub(super) fn submit_close_flush_if_ready(&mut self) {
         let CloseStage::Saving(flush_id) = self.close else {
             return;
@@ -277,6 +297,8 @@ impl Engine {
         self.close = CloseStage::Flushing(flush_id);
     }
 
+    /// Time until something is due: a write, a retry, more reclaiming or a close.
+    /// `None` lets the engine thread sleep until a message arrives.
     pub(super) fn next_wakeup(&self, now: Instant) -> Option<Duration> {
         let writes = self.write_due_at();
         let loads = self
@@ -296,6 +318,7 @@ impl Engine {
             .map(|at| at.saturating_duration_since(now))
     }
 
+    /// Tells the storage worker to finish its queue and stop.
     pub(super) fn stop_worker(&mut self) {
         if matches!(self.close, CloseStage::Stopping | CloseStage::Stopped) {
             return;
@@ -307,6 +330,8 @@ impl Engine {
         }
     }
 
+    /// The storage worker is gone, so nothing can be saved any more. Edits are
+    /// refused from here on and the status says why.
     pub(super) fn disconnected(&mut self) {
         if !self.storage_disconnected {
             tracing::error!("storage worker disconnected");
@@ -318,6 +343,7 @@ impl Engine {
     }
 }
 
+/// A change that sets a cell to typed text.
 fn input_change(position: CellPosition, input: &str) -> CellChange {
     CellChange {
         position,

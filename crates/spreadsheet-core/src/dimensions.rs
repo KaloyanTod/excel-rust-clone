@@ -1,3 +1,6 @@
+//! Row heights and column widths: a default and the few that differ from it,
+//! by row or column ID.
+
 use std::{collections::BTreeMap, fmt};
 
 use crate::SheetError;
@@ -202,6 +205,7 @@ impl Default for SheetDimensions {
     }
 }
 
+/// Refuses sizes that are zero, negative, infinite or NaN.
 pub(crate) fn validate_dimension_size(axis: DimensionAxis, value: f32) -> Result<(), SheetError> {
     if value.is_finite() && value > 0.0 {
         Ok(())

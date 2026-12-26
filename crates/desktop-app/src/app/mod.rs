@@ -28,8 +28,11 @@ use grid::ResizeSession;
 use name_box::NameBox;
 use scrollbar::{InfiniteScrollbarState, SCROLLBAR_THICKNESS};
 
+/// Height kept free for the status bar, in points.
 const STATUS_HEIGHT: f32 = 24.0;
 
+/// The window. It owns the session (what the screen knows), the handle to the
+/// engine thread (which owns the workbook), and state that only widgets need.
 pub struct SpreadsheetApp {
     session: WorkbookSession,
     engine: Option<EngineHandle>,
@@ -59,6 +62,8 @@ impl SpreadsheetApp {
         }
     }
 
+    /// Closes the window once a close was requested and the engine has stopped.
+    /// Joining is short by then: the engine thread has nothing left to do.
     fn exit_if_ready(&mut self, ctx: &egui::Context) {
         if self.exit_sent || !self.session.ready_to_exit() {
             return;
@@ -70,6 +75,7 @@ impl SpreadsheetApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
+    /// Commits an open editor and writes pending changes now.
     fn save(&mut self) {
         let _ = self.session.commit_edit(false);
         self.session.save();

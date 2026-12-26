@@ -26,6 +26,7 @@ pub(crate) struct Transaction {
     pub(crate) selection: Selection,
 }
 
+/// Which way to walk through the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     Undo,
@@ -41,6 +42,7 @@ pub(crate) struct History {
 }
 
 impl History {
+    /// An empty history that keeps up to `depth` steps.
     pub(crate) fn new(depth: usize) -> Self {
         Self {
             undo: VecDeque::new(),
@@ -67,6 +69,7 @@ impl History {
         self.undo.drain(..).collect()
     }
 
+    /// Whether there is a step in this direction.
     pub(crate) fn can(&self, direction: Direction) -> bool {
         match direction {
             Direction::Undo => !self.undo.is_empty(),
@@ -74,6 +77,7 @@ impl History {
         }
     }
 
+    /// The next step in this direction. It stays where it is until [`Self::complete`].
     pub(crate) fn peek(&self, direction: Direction) -> Option<&Transaction> {
         match direction {
             Direction::Undo => self.undo.back(),

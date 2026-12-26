@@ -189,6 +189,7 @@ impl MemoryStorage {
         submitted.and(joined)
     }
 
+    /// Waits for the worker thread; does nothing the second time.
     fn join_worker(&mut self) -> Result<(), StorageError> {
         let Some(worker) = self.worker.take() else {
             return Ok(());

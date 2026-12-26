@@ -97,6 +97,7 @@ pub(super) struct RangeAccumulator {
 }
 
 impl RangeAccumulator {
+    /// Adds the stored totals of one chunk's column.
     pub(super) fn add_column(&mut self, column: &ColumnTotals) {
         self.cells += u64::from(column.cells);
         if column.numbers > 0 {
@@ -106,6 +107,7 @@ impl RangeAccumulator {
         }
     }
 
+    /// Adds one cell.
     pub(super) fn add_value(&mut self, value: &CellValue) {
         self.cells += 1;
         if let CellValue::Number(number) = value {
@@ -115,11 +117,13 @@ impl RangeAccumulator {
         }
     }
 
+    /// Widens the smallest and largest number seen so far.
     fn merge_extremes(&mut self, min: f64, max: f64) {
         self.min = Some(self.min.map_or(min, |known| known.min(min)));
         self.max = Some(self.max.map_or(max, |known| known.max(max)));
     }
 
+    /// The totals of everything added.
     pub(super) fn finish(self) -> RangeTotals {
         RangeTotals {
             cells: self.cells,

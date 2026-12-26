@@ -283,6 +283,8 @@ impl VirtualSheet {
         }
     }
 
+    /// Everything about the workbook except its cells, as it is now. Storage gets
+    /// this copy, so the sheet can go on changing while it is written.
     #[must_use]
     pub fn metadata_snapshot(&self) -> WorkbookMetadataSnapshot {
         WorkbookMetadataSnapshot {
@@ -313,6 +315,7 @@ impl VirtualSheet {
         }
     }
 
+    /// Deleted ID ranges on one axis that still have stored cells.
     pub(super) fn detached_ranges(&self, axis: DimensionAxis) -> Vec<IdRange> {
         self.detached
             .iter()

@@ -5,6 +5,7 @@ use spreadsheet_core::{
     RequestId, WorkbookMetadataSnapshot,
 };
 
+/// Default cache budget: 128 MiB, about 20 dense chunks of numbers.
 const DEFAULT_MAX_ESTIMATED_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
 /// Byte and prefetch policy for decoded chunks.
@@ -28,14 +29,23 @@ impl Default for CacheConfig {
 /// Observable decoded-cache and asynchronous request counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkCacheStats {
+    /// Planned chunks that were in memory.
     pub hits: u64,
+    /// Planned chunks that had to be read.
     pub misses: u64,
+    /// Chunks dropped to stay within the budget.
     pub evictions: u64,
+    /// Chunks in memory.
     pub resident_chunks: usize,
+    /// Estimated memory of those chunks.
     pub resident_bytes: usize,
+    /// Chunks with unsaved changes.
     pub dirty_chunks: usize,
+    /// Chunks being read.
     pub in_flight_reads: usize,
+    /// Write requests without an answer yet.
     pub in_flight_writes: usize,
+    /// Chunks whose stored data could not be read.
     pub unreadable_chunks: usize,
 }
 
@@ -56,16 +66,22 @@ pub enum CellAvailability<'a> {
 /// Result of one populated-cell mutation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MutationOutcome {
+    /// What the cell held before.
     pub previous: Option<Cell>,
+    /// Filled cells in the workbook after the change.
     pub populated_cell_count: u64,
+    /// The chunk that was changed.
     pub chunk_key: ChunkKey,
+    /// The chunk's count of changes; 0 if nothing had to change.
     pub generation: u64,
 }
 
 /// One cell assignment inside an atomic batch. `cell: None` clears the cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellChange {
+    /// Which cell.
     pub position: CellPosition,
+    /// The new content.
     pub cell: Option<Cell>,
 }
 
@@ -92,6 +108,7 @@ impl CellChange {
 /// An insert or delete applied to one axis, with what undo and redo need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructureEdit {
+    /// Rows or columns.
     pub axis: DimensionAxis,
     /// The map before the edit; apply it to undo.
     pub before: AxisMap,
@@ -116,27 +133,39 @@ pub enum ReclaimStep {
 /// A deduplicated non-blocking chunk read request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadPlan {
+    /// Number the answer will carry.
     pub request_id: RequestId,
+    /// The view the request was made for.
     pub view_epoch: u64,
+    /// Chunks to read, the most urgent first.
     pub keys: Vec<ChunkKey>,
 }
 
 /// A coalesced write request and its matching metadata generation.
 #[derive(Debug, Clone)]
 pub struct WritebackPlan {
+    /// Number the answer will carry.
     pub request_id: RequestId,
+    /// Chunks to write or delete.
     pub chunks: Vec<ChunkWriteSnapshot>,
+    /// Metadata, if it changed.
     pub metadata: Option<WorkbookMetadataSnapshot>,
 }
 
 /// Region planner diagnostics for tracing and tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PrepareRegionStats {
+    /// Chunks that are visible or pinned.
     pub required_chunks: usize,
+    /// Of those, the ones in memory.
     pub resident_chunks: usize,
+    /// Of those, the ones with nothing stored.
     pub confirmed_empty_chunks: usize,
+    /// Of those, the ones that cannot be read.
     pub unreadable_chunks: usize,
+    /// Chunks this plan asks for, including prefetched ones.
     pub requested_chunks: usize,
+    /// Whether every required chunk is in memory or known to be empty.
     pub ready: bool,
 }
 

@@ -1,3 +1,6 @@
+//! Times the layout of the visible rows and columns. Run it with
+//! `cargo bench -p spreadsheet-renderer`.
+
 use std::{hint::black_box, time::Instant};
 
 use spreadsheet_core::{Cell, CellPosition, SheetView};

@@ -37,6 +37,7 @@ impl Default for CodecConfig {
     }
 }
 
+/// Refuses chunks without rows or columns.
 fn validate_shape(shape: ChunkShape) -> Result<(), String> {
     if shape.rows == 0 || shape.columns == 0 {
         Err(format!(

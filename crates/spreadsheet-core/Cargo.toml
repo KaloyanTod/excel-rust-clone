@@ -8,5 +8,5 @@ rust-version = "1.97"
 [dependencies]
 thiserror = "2.0.19"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

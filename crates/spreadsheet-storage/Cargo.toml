@@ -23,5 +23,5 @@ tempfile = "3.23.0"
 name = "chunk_codec"
 harness = false
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

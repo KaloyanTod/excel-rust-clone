@@ -246,6 +246,7 @@ impl VirtualSheet {
         }
     }
 
+    /// The next stored chunk after `cursor` whose bounds touch the deleted IDs.
     pub(super) fn next_reclaim_key(
         &self,
         axis: DimensionAxis,
@@ -285,6 +286,7 @@ impl VirtualSheet {
         }
     }
 
+    /// Clears the cells of deleted rows or columns in one loaded chunk.
     pub(super) fn clear_detached_cells(
         &mut self,
         key: ChunkKey,
@@ -336,6 +338,7 @@ impl VirtualSheet {
         self.structure_changed();
     }
 
+    /// Forgets the custom sizes of deleted rows or columns.
     pub(super) fn drop_detached_sizes(&mut self, axis: DimensionAxis, range: IdRange) {
         let sizes = match axis {
             DimensionAxis::Row => self.dimensions.rows_mut(),
@@ -351,6 +354,7 @@ impl VirtualSheet {
         }
     }
 
+    /// The map of one axis, for changing it.
     pub(super) fn axis_map_mut(&mut self, axis: DimensionAxis) -> &mut AxisMap {
         match axis {
             DimensionAxis::Row => &mut self.rows,

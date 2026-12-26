@@ -32,6 +32,7 @@ impl VirtualSheet {
         self.maintain_cache();
     }
 
+    /// Drops one pin without evicting anything yet.
     pub(super) fn release_pin(&mut self, key: ChunkKey) {
         if let Some(count) = self.interaction_pins.get_mut(&key) {
             *count = count.saturating_sub(1);
@@ -41,6 +42,7 @@ impl VirtualSheet {
         }
     }
 
+    /// Counters for the status bar, logs and tests.
     #[must_use]
     pub fn cache_stats(&self) -> ChunkCacheStats {
         ChunkCacheStats {
@@ -56,6 +58,7 @@ impl VirtualSheet {
         }
     }
 
+    /// The cached chunk, created empty if nothing is stored for it.
     pub(super) fn ensure_entry(&mut self, key: ChunkKey) -> &mut CacheEntry {
         if !self.cache.contains(&key) {
             let entry = CacheEntry::clean(DecodedChunk::default());
@@ -67,6 +70,7 @@ impl VirtualSheet {
             .expect("entry was inserted immediately above")
     }
 
+    /// Counts the chunk's bytes again after a change and evicts others if needed.
     pub(super) fn finish_entry_mutation(&mut self, key: ChunkKey) {
         if let Some(entry) = self.cache.peek_mut(&key) {
             self.resident_bytes = self.resident_bytes.saturating_sub(entry.estimated_bytes);
@@ -76,6 +80,7 @@ impl VirtualSheet {
         self.maintain_cache();
     }
 
+    /// Caches a chunk exactly as it is on disk.
     pub(super) fn insert_clean_entry_arc(&mut self, key: ChunkKey, data: Arc<DecodedChunk>) {
         self.remove_entry(key);
         let entry = CacheEntry::clean_arc(data);
@@ -83,6 +88,7 @@ impl VirtualSheet {
         self.cache.put(key, entry);
     }
 
+    /// Drops a chunk from the cache, along with any note that it is unsaved.
     pub(super) fn remove_entry(&mut self, key: ChunkKey) {
         if let Some(entry) = self.cache.pop(&key) {
             self.resident_bytes = self.resident_bytes.saturating_sub(entry.estimated_bytes);
@@ -90,6 +96,9 @@ impl VirtualSheet {
         self.dirty_keys.remove(&key);
     }
 
+    /// Evicts the least recently used chunks until the cache fits its budget.
+    /// Visible, pinned, unsaved and currently written chunks always stay, so the
+    /// cache can be over its budget for a while.
     pub(super) fn maintain_cache(&mut self) {
         let attempts = self.cache.len();
         for _ in 0..attempts {

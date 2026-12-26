@@ -6,6 +6,9 @@ use super::*;
 const RECLAIM_STEPS_PER_POLL: usize = 8;
 
 impl Engine {
+    /// Undoes or redoes one step and selects what was selected when it was made.
+    /// Cell changes are applied like any edit; an insert or delete only puts the
+    /// earlier row or column map back.
     pub(super) fn apply_history(&mut self, direction: Direction) {
         let Some(transaction) = self.history.peek(direction) else {
             return;
@@ -63,11 +66,13 @@ impl Engine {
         self.release(evicted);
     }
 
+    /// Forgets all steps, for example after a change too large to record.
     pub(super) fn clear_history(&mut self) {
         let dropped = self.history.clear();
         self.release(dropped);
     }
 
+    /// Lets the cells of deleted rows and columns go once no step can restore them.
     pub(super) fn release(&mut self, transactions: Vec<Transaction>) {
         for transaction in transactions {
             if let Change::Structure(edit) = transaction.change
@@ -78,6 +83,9 @@ impl Engine {
         }
     }
 
+    /// Applies cell changes and records how to reverse them. A change that changes
+    /// nothing is not recorded; one with too many cells is applied, but the
+    /// history before it is dropped.
     pub(super) fn apply_recorded(
         &mut self,
         changes: Vec<CellChange>,

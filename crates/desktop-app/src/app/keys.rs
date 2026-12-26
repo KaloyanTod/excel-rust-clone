@@ -3,6 +3,8 @@
 use super::*;
 
 impl SpreadsheetApp {
+    /// Passes a key press to the session, unless a text field, an editor or an
+    /// open menu should get it.
     pub(super) fn keyboard(&mut self, ui: &egui::Ui, grid_has_focus: bool) {
         if self.session.editing().is_some()
             || ui.ctx().text_edit_focused()
@@ -26,6 +28,7 @@ pub(super) fn take_navigation(
 ) -> Option<GridInput> {
     use egui::{Key, Modifiers};
 
+    /// Each arrow key and the rows and columns it moves by.
     const ARROWS: [(Key, i64, i64); 4] = [
         (Key::ArrowUp, -1, 0),
         (Key::ArrowDown, 1, 0),

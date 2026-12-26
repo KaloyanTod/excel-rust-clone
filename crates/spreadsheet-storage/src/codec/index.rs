@@ -5,6 +5,7 @@ use super::*;
 /// Index entries holding only bounds: a version byte and five `u32`s.
 const CHUNK_INDEX_V1: u8 = 1;
 
+/// Exact length of a version 1 entry.
 const CHUNK_INDEX_V1_BYTES: usize = 21;
 
 /// Index entries holding bounds and per-column totals (postcard).
@@ -20,6 +21,7 @@ pub struct ChunkIndexEntry {
     pub totals: Option<ChunkTotals>,
 }
 
+/// A version 2 entry after its version byte: bounds, then totals.
 #[derive(Debug, Serialize, Deserialize)]
 struct ChunkIndexEntryV2 {
     cells: u32,
@@ -30,6 +32,7 @@ struct ChunkIndexEntryV2 {
     columns: Vec<ColumnTotalsV2>,
 }
 
+/// Totals of one column.
 #[derive(Debug, Serialize, Deserialize)]
 struct ColumnTotalsV2 {
     column: u32,

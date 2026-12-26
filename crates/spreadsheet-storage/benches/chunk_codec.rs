@@ -1,3 +1,6 @@
+//! Times encoding, decoding and storing chunks. Run it with
+//! `cargo bench -p spreadsheet-storage`.
+
 use std::{
     hint::black_box,
     sync::{Arc, mpsc},

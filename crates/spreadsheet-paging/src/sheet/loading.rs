@@ -17,12 +17,15 @@ impl VirtualSheet {
             return (stats, None);
         }
 
+        // Visible chunks must stay in memory from now on; the ones that were
+        // visible before may go.
         let visible_bounds = self.region_chunk_bounds(region);
         let mut visible_keys = Vec::new();
         for bounds in &visible_bounds {
             visible_keys.extend(collect_keys(*bounds, usize::MAX));
         }
         self.pinned_keys = visible_keys.iter().copied().collect();
+        // Chunks around them are read ahead, so scrolling finds them loaded.
         let margin = u64::from(self.cache_config.prefetch_chunk_margin);
         let maximum = self.chunk_shape.maximum_key();
         let mut prefetch_keys = Vec::new();
@@ -45,6 +48,8 @@ impl VirtualSheet {
             ));
         }
 
+        // Most urgent first, because one request holds a limited number: chunks a
+        // command waits for, then visible ones, then the ones read ahead.
         let mut keys = self.interaction_pins.keys().copied().collect::<Vec<_>>();
         keys.sort_unstable();
         let mut seen = keys.iter().copied().collect::<HashSet<_>>();
@@ -67,6 +72,8 @@ impl VirtualSheet {
                     .filter(|key| !self.pinned_keys.contains(key)),
             )
             .count();
+        // Ask only for chunks that are stored, readable, not in memory and not on
+        // their way already. Looking them up also marks them as recently used.
         let mut requested = Vec::new();
         for key in keys {
             let required =

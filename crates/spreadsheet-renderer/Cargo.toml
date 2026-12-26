@@ -14,5 +14,5 @@ tracing = "0.1.44"
 name = "visible_layout"
 harness = false
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ use spreadsheet_core::UNREADABLE_STATUS;
 
 use super::*;
 
+/// Whether rows or columns are inserted or deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Restructure {
     Insert,
@@ -36,6 +37,7 @@ pub(super) enum Op {
     },
 }
 
+/// A command, its number, and what it holds while it waits.
 #[derive(Debug, Clone)]
 pub(super) struct Queued {
     seq: CommandSeq,
@@ -53,6 +55,7 @@ pub(super) enum Step {
     Refuse(Option<String>),
 }
 
+/// Status while the first command in the queue waits for chunks.
 const LOADING: &str = "Loading cells...";
 
 /// Status shown when a command was issued against row and column maps that
@@ -61,6 +64,7 @@ const STALE_GEOMETRY: &str =
     "The rows or columns changed before this command arrived; nothing was done";
 
 impl Engine {
+    /// Adds a command and runs what can run. A refused command is only acknowledged.
     pub(super) fn enqueue(&mut self, seq: CommandSeq, op: Op) {
         if !self.accepts_edits() {
             self.events.push(EngineEvent::Done(seq));
@@ -122,6 +126,9 @@ impl Engine {
         }
     }
 
+    /// Releases the command's chunks, sends the screen what changed, and
+    /// acknowledges the command. In that order: the screen drops its own copy of
+    /// an edit when the acknowledgement arrives.
     pub(super) fn finish_queued(&mut self, queued: Queued) {
         for key in queued.pins {
             self.sheet.unpin_chunk(key);
@@ -130,12 +137,16 @@ impl Engine {
         self.events.push(EngineEvent::Done(queued.seq));
     }
 
+    /// Clears the loading status, but no other message.
     fn loading_ended(&mut self) {
         if self.status == LOADING {
             self.status = "Ready".to_owned();
         }
     }
 
+    /// Decides what the command needs without changing the sheet: it can run, must
+    /// wait for chunks, or is refused (its row was deleted, it was issued against
+    /// an outdated view, or its cells cannot be read).
     pub(super) fn step(&self, op: &mut Op) -> Step {
         match op {
             Op::Edit { cell, .. } => {
@@ -201,6 +212,7 @@ impl Engine {
         }
     }
 
+    /// Whether a command that touches these chunks can run now.
     pub(super) fn readiness(&self, keys: Vec<ChunkKey>) -> Step {
         if self.sheet.first_unreadable(keys.iter().copied()).is_some() {
             Step::Refuse(Some(UNREADABLE_STATUS.to_owned()))
@@ -215,6 +227,7 @@ impl Engine {
         }
     }
 
+    /// Carries out a command whose chunks are all loaded.
     pub(super) fn run(&mut self, op: Op) {
         match op {
             Op::Edit { cell, value } => {
@@ -249,6 +262,7 @@ impl Engine {
         }
     }
 
+    /// Clears every filled cell of the region as one step for undo.
     pub(super) fn clear_range(&mut self, region: CellRegion) {
         let changes = match self.sheet.populated_cells_in(region) {
             Ok(positions) => positions
@@ -265,6 +279,7 @@ impl Engine {
         }
     }
 
+    /// Inserts or deletes rows or columns and says what happened.
     pub(super) fn restructure(
         &mut self,
         axis: DimensionAxis,
@@ -306,6 +321,7 @@ impl Engine {
         }
     }
 
+    /// Sends the new row and column maps to the screen and records the step for undo.
     pub(super) fn record_structure(&mut self, label: &'static str, edit: StructureEdit) {
         self.geometry_changed();
         self.record(Transaction {

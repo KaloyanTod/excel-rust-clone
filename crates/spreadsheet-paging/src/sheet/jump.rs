@@ -21,6 +21,7 @@ pub struct Jump {
     measured: HashSet<ChunkKey>,
 }
 
+/// The questions a search answers, in this order. Only `Start` is always asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     /// Is the starting cell filled? If not, which one is next?
@@ -42,6 +43,7 @@ pub enum JumpStep {
     Load(ChunkKey),
 }
 
+/// Result of one walk along the row or column.
 enum Search {
     Found(u64),
     /// Nothing up to the end of the axis.
@@ -71,6 +73,7 @@ impl Jump {
         }
     }
 
+    /// The index the search began at, on the axis it moves along.
     fn start(&self) -> u64 {
         match self.arrow.axis() {
             DimensionAxis::Row => self.from.row,
@@ -78,6 +81,7 @@ impl Jump {
         }
     }
 
+    /// The cell at `index` on the row or column being searched.
     fn at(&self, index: u64) -> JumpStep {
         JumpStep::At(match self.arrow.axis() {
             DimensionAxis::Row => CellPosition::new(index, self.from.column),
@@ -139,6 +143,7 @@ impl VirtualSheet {
         }
     }
 
+    /// Asks for a chunk, or gives up if it cannot be read.
     fn load_step(&self, key: ChunkKey) -> Result<JumpStep, SheetError> {
         if self.unreadable.contains(&key) {
             Err(SheetError::ChunkUnreadable(key))

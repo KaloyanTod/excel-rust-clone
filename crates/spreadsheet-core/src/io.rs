@@ -13,15 +13,20 @@ pub type FlushId = u64;
 /// One immutable chunk generation handed to a storage worker.
 #[derive(Debug, Clone)]
 pub struct ChunkWriteSnapshot {
+    /// Which chunk.
     pub key: ChunkKey,
+    /// The sheet's count of changes to this chunk, repeated in the answer.
     pub generation: u64,
+    /// Its cells; empty means the stored chunk is deleted.
     pub data: Arc<DecodedChunk>,
 }
 
 /// One loaded key; `None` confirms it disappeared from persistence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedChunk {
+    /// Which chunk.
     pub key: ChunkKey,
+    /// Its cells, or `None` if nothing is stored any more.
     pub data: Option<Arc<DecodedChunk>>,
 }
 
@@ -30,12 +35,16 @@ pub struct LoadedChunk {
 pub struct WorkbookMetadataSnapshot {
     /// UI-side dirty generation; codecs intentionally do not serialize it.
     pub generation: u64,
+    /// Rows and columns per chunk; fixed when the workbook is created.
     pub chunk_shape: ChunkShape,
     /// Selection restore point. It is view state: it is written only as part
     /// of document metadata writes and on close.
     pub active_cell: CellPosition,
+    /// Number of filled cells.
     pub populated_cell_count: u64,
+    /// Height of rows without a custom one.
     pub default_row_height: f32,
+    /// Width of columns without a custom one.
     pub default_column_width: f32,
     /// Custom row heights keyed by row ID.
     pub row_height_overrides: Vec<(u64, f32)>,

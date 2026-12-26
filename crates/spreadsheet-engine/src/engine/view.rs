@@ -10,6 +10,8 @@ const VIEW_MARGIN_CHUNKS: u64 = 1;
 const MAX_VIEW_CHUNKS: usize = 512;
 
 impl Engine {
+    /// The screen scrolled or selected something: loads and sends the chunks that
+    /// came into view and drops the ones that left it.
     pub(super) fn set_view(&mut self, region: Option<CellRegion>, selection: Selection) {
         if matches!(self.close, CloseStage::Open) {
             self.selection = selection;
@@ -130,6 +132,7 @@ impl Engine {
         self.sync_view();
     }
 
+    /// Sets a row height or column width and confirms the size to the screen.
     pub(super) fn resize(&mut self, axis: DimensionAxis, id: u64, size: f32) {
         if !self.accepts_edits() || !self.sheet.is_open() {
             return;

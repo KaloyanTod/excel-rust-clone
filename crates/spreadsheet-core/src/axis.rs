@@ -17,6 +17,7 @@ pub struct IdRange {
 }
 
 impl IdRange {
+    /// The span of `len` IDs that begins at `first`.
     #[must_use]
     pub const fn new(first: u64, len: u64) -> Self {
         Self { first, len }
@@ -53,6 +54,7 @@ pub struct AxisRun {
 /// Persisted form of an [`AxisMap`]: its runs in visible order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxisLayout {
+    /// Runs in visible order; together they cover the axis.
     pub runs: Vec<AxisRun>,
     /// Next ID handed to an inserted row or column.
     pub next_fresh_id: u64,
@@ -61,11 +63,16 @@ pub struct AxisLayout {
 /// A visible span and the IDs it maps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment {
+    /// First visible index.
     pub visible_start: u64,
+    /// ID shown at `visible_start`; the rest follow consecutively.
     pub first_id: u64,
+    /// Number of indices.
     pub len: u64,
 }
 
+/// Consecutive indices from `start` that show consecutive IDs from `first_id`.
+/// Runs lie next to each other and cover the whole axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Run {
     start: u64,
@@ -74,10 +81,12 @@ struct Run {
 }
 
 impl Run {
+    /// One past the last visible index.
     const fn end(self) -> u64 {
         self.start + self.len
     }
 
+    /// The IDs this run shows.
     const fn ids(self) -> IdRange {
         IdRange::new(self.first_id, self.len)
     }
@@ -187,6 +196,7 @@ impl AxisMap {
         self.limit
     }
 
+    /// Number of runs: a measure of how fragmented the axis is.
     #[must_use]
     pub fn run_count(&self) -> usize {
         self.runs.len()
@@ -357,6 +367,7 @@ impl AxisMap {
         self.next_fresh_id = next_fresh_id;
     }
 
+    /// Refuses a range that does not lie on the axis.
     fn check_range(&self, at: u64, count: u64) -> Result<(), SheetError> {
         if at < self.limit && count <= self.limit - at {
             Ok(())
@@ -365,6 +376,7 @@ impl AxisMap {
         }
     }
 
+    /// Hands out `count` IDs that were never used before.
     fn allocate(&mut self, count: u64) -> Result<u64, SheetError> {
         let first = self.next_fresh_id;
         self.next_fresh_id = first
@@ -374,6 +386,7 @@ impl AxisMap {
         Ok(first)
     }
 
+    /// Slot of the run that shows `visible`.
     fn run_index(&self, visible: u64) -> usize {
         self.runs
             .partition_point(|run| run.start <= visible)
@@ -403,6 +416,8 @@ impl AxisMap {
         slot + 1
     }
 
+    /// Cuts off what an insert pushed past the end of the axis and returns the
+    /// IDs that were cut.
     fn truncate_to_limit(&mut self) -> Vec<IdRange> {
         let mut pushed_off = Vec::new();
         while let Some(last) = self.runs.last_mut() {
@@ -422,6 +437,8 @@ impl AxisMap {
         pushed_off
     }
 
+    /// Joins neighbouring runs whose IDs continue each other, such as the two
+    /// halves left by an insert that was undone, then rebuilds the ID index.
     fn merge_contiguous(&mut self) {
         let mut merged: Vec<Run> = Vec::with_capacity(self.runs.len());
         for run in self.runs.drain(..) {
@@ -438,6 +455,7 @@ impl AxisMap {
         self.rebuild_id_index();
     }
 
+    /// Sorts the runs by ID again. Needed after every change of the runs.
     fn rebuild_id_index(&mut self) {
         self.by_id = (0..self.runs.len()).collect();
         let runs = &self.runs;

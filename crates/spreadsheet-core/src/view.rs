@@ -75,6 +75,7 @@ impl ViewCache {
         }
     }
 
+    /// Whether the engine has opened the workbook.
     #[must_use]
     pub const fn is_open(&self) -> bool {
         self.open
@@ -85,6 +86,7 @@ impl ViewCache {
         self.open = true;
     }
 
+    /// The row and column maps and sizes the grid is drawn with.
     #[must_use]
     pub const fn geometry(&self) -> &Geometry {
         &self.geometry

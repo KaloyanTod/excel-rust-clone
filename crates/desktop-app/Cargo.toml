@@ -16,5 +16,5 @@ spreadsheet-storage = { path = "../spreadsheet-storage" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
