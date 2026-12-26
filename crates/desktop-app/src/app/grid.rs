@@ -171,6 +171,14 @@ impl SpreadsheetApp {
             self.drag_selecting = false;
         }
 
+        // egui moves the focus to a neighbouring widget on arrow keys, such as up
+        // to the formula bar, unless the focused widget claims them.
+        let arrows = egui::EventFilter {
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, arrows));
         self.keyboard(ui, response.has_focus());
         self.apply_view_requests();
 

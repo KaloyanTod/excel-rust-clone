@@ -42,7 +42,7 @@ Branch `claude/cool-gates-82jgds`, merged to `main` and released to `prod`. Late
   chunk index (`dea771b`); selection totals in the status bar (`d8dcb05`).
 - `04a59d0` stage 1: permanent row/column IDs, data bounds, Excel-style insert/delete.
 
-273 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean. CI
+276 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean. CI
 (`.github/workflows/ci.yml`) runs the same commands on every push.
 
 ### Crates
@@ -221,6 +221,8 @@ DISPLAY=:99 EXCEL_RUST_WORKBOOK=/tmp/w.redb target/debug/desktop-app &
   `SetKeyboardState`. Tab reaches the menus, the name box and the formula bar. Posted mouse input does
   not work there, so test mouse behaviour headlessly (`Track` in `app/scrollbar.rs`, `Screen` in
   `app/name_box.rs`).
+- Do not open the app on the user's computer without asking. `Headless` in `app/mod.rs` runs the whole
+  window without a screen.
 - egui's `Response::has_focus` is false while another window is in front. Use
   `memory.has_focus(id)` to decide whether a text field is still being edited.
 - Key presses must go through `WorkbookSession::input`. A key that acts at once can hit the wrong cell

@@ -41,9 +41,13 @@ closes when the engine reports that it has stopped.
 - `Response::has_focus` is false while another window is in front. Ask `memory.has_focus(id)` whether
   a text field is being edited.
 - A key that a text field has used must be consumed, or the grid acts on it in the same frame.
+- egui moves the focus between widgets with the arrow keys. A widget that needs them, like the grid, must
+  claim them with `set_focus_lock_filter`.
 - Do not request repaints without a reason: an idle window must use no processor time.
 
 ## Tests
 
-Keys, scrollbars and the name box are tested without a window, at the end of their files. `Track` and
-`Screen` there simulate a pointer and a keyboard frame by frame.
+All of it runs without opening a window. `Headless` in [`app/mod.rs`](../../crates/desktop-app/src/app/mod.rs)
+is the whole window with a simulated mouse and keyboard; it draws only when something asks for it, like
+the real one. Use it for anything that involves more than one part. Keys, scrollbars and the name box
+have their own tests at the end of their files.
