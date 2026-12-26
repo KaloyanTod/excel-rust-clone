@@ -275,6 +275,27 @@ impl AxisMap {
         range.len > 0 && self.last_visible_in(range.first, range.last()).is_some()
     }
 
+    /// Returns whether every ID in `first..=last` is on the axis.
+    #[must_use]
+    pub fn all_mapped(&self, first: u64, last: u64) -> bool {
+        let begin = self
+            .by_id
+            .partition_point(|&index| self.runs[index].first_id <= first)
+            .saturating_sub(1);
+        let mut needed = first;
+        for &index in &self.by_id[begin..] {
+            let ids = self.runs[index].ids();
+            if !ids.contains(needed) {
+                return false;
+            }
+            if ids.last() >= last {
+                return true;
+            }
+            needed = ids.last() + 1;
+        }
+        false
+    }
+
     /// Inserts `count` fresh indices at `at`. Indices pushed past the end of
     /// the axis leave it; their IDs are returned.
     pub fn insert(&mut self, at: u64, count: u64) -> Result<Vec<IdRange>, SheetError> {
@@ -657,5 +678,21 @@ mod tests {
         assert!(map.is_identity());
         let pushed = map.insert(90, 10).expect("fill to the end");
         assert_eq!(pushed, [IdRange::new(90, 10)]);
+    }
+
+    #[test]
+    fn all_mapped_needs_every_id() {
+        let mut map = AxisMap::identity(100);
+        assert!(map.all_mapped(0, 99));
+        assert!(!map.all_mapped(99, 100));
+        let _ = map.delete(10, 5).expect("delete");
+        assert!(map.all_mapped(0, 9));
+        assert!(map.all_mapped(15, 99));
+        assert!(!map.all_mapped(9, 15));
+        assert!(!map.all_mapped(11, 12));
+        // Deleting made IDs 100 to 104, and inserting makes 105 and 106.
+        let _ = map.insert(3, 2).expect("insert");
+        assert!(map.all_mapped(105, 106));
+        assert!(map.all_mapped(0, 9), "split, but complete");
     }
 }

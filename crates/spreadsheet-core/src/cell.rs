@@ -25,6 +25,25 @@ impl CellPosition {
         Self { row, column }
     }
 
+    /// Reads a cell name such as `B12`, `cn7` or `$A$1`.
+    #[must_use]
+    pub fn from_a1(name: &str) -> Option<Self> {
+        let name = name.trim();
+        let name = name.strip_prefix('$').unwrap_or(name);
+        let (letters, row) = name.split_at(name.find(|c: char| !c.is_ascii_alphabetic())?);
+        let row = row.strip_prefix('$').unwrap_or(row);
+        if letters.is_empty() || !row.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let column = letters.bytes().try_fold(0_u64, |column, letter| {
+            let digit = u64::from(letter.to_ascii_uppercase() - b'A') + 1;
+            column.checked_mul(26)?.checked_add(digit)
+        })?;
+        let row = row.parse::<u64>().ok()?;
+        let position = Self::new(row.checked_sub(1)?, column - 1);
+        position.is_valid().then_some(position)
+    }
+
     /// Returns whether both coordinates are on the sheet.
     #[must_use]
     pub const fn is_valid(self) -> bool {
@@ -481,5 +500,53 @@ mod tests {
             CellValue::parse_editor_input(" 123"),
             CellValue::Text(" 123".to_owned())
         );
+    }
+
+    #[test]
+    fn cell_names_are_read_as_typed() {
+        let at = |row, column| Some(CellPosition::new(row, column));
+        for (name, expected) in [
+            ("A1", at(0, 0)),
+            ("b12", at(11, 1)),
+            ("Z1", at(0, 25)),
+            ("AA1", at(0, 26)),
+            ("CN100", at(99, 91)),
+            ("$C$3", at(2, 2)),
+            ("C$3", at(2, 2)),
+            ("  XFD1048576 ", at(1_048_575, 16_383)),
+            ("A4611686018427387904", at(SHEET_ROWS - 1, 0)),
+        ] {
+            assert_eq!(CellPosition::from_a1(name), expected, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn names_of_no_cell_are_refused() {
+        for name in [
+            "",
+            " ",
+            "A",
+            "7",
+            "A0",
+            "A-1",
+            "A+1",
+            "1A",
+            "A1B",
+            "A 1",
+            "$",
+            "$$A1",
+            "A$$1",
+            "A1$",
+            "A1.5",
+            "\u{c4}1",
+            "A\u{661}",
+            // One past the last row, and far past the last column.
+            "A4611686018427387905",
+            "A99999999999999999999999",
+            "ZZZZZZZZZZZZZZ1",
+            "ZZZZZZZZZZZZZZZZZZZZZZZZ1",
+        ] {
+            assert_eq!(CellPosition::from_a1(name), None, "{name:?}");
+        }
     }
 }

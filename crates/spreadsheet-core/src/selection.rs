@@ -1,7 +1,33 @@
 //! Rectangular cell selection. Selection is view state: it is never part of
 //! the document's dirty generation and never triggers persistence by itself.
 
-use crate::{CellPosition, CellRegion};
+use crate::{CellPosition, CellRegion, DimensionAxis};
+
+/// A direction on the sheet, named after its arrow key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Arrow {
+    /// The axis whose index changes.
+    #[must_use]
+    pub const fn axis(self) -> DimensionAxis {
+        match self {
+            Self::Up | Self::Down => DimensionAxis::Row,
+            Self::Left | Self::Right => DimensionAxis::Column,
+        }
+    }
+
+    /// Whether the index grows.
+    #[must_use]
+    pub const fn is_forward(self) -> bool {
+        matches!(self, Self::Down | Self::Right)
+    }
+}
 
 const LAST_CELL_INDEX: u64 = u64::MAX - 1;
 
@@ -24,6 +50,19 @@ impl Selection {
         Self {
             active: position,
             focus: position,
+        }
+    }
+
+    /// Reads a cell name (`B12`) or a range (`A1:C9`, whose first cell becomes
+    /// the active one).
+    #[must_use]
+    pub fn from_a1(name: &str) -> Option<Self> {
+        match name.split_once(':') {
+            Some((active, focus)) => Some(
+                Self::single(CellPosition::from_a1(active)?)
+                    .extended_to(CellPosition::from_a1(focus)?),
+            ),
+            None => CellPosition::from_a1(name).map(Self::single),
         }
     }
 
@@ -189,5 +228,19 @@ mod tests {
     fn invalid_boundary_positions_are_clamped() {
         let selection = Selection::single(CellPosition::new(u64::MAX, u64::MAX));
         assert_eq!(selection.active(), CellPosition::new(LAST, LAST));
+    }
+
+    #[test]
+    fn names_select_cells_and_ranges() {
+        let at = CellPosition::new;
+        assert_eq!(
+            Selection::from_a1("cn7"),
+            Some(Selection::single(at(6, 91)))
+        );
+        let range = Selection::from_a1(" B2 : D9 ").expect("a range");
+        assert_eq!((range.active(), range.focus()), (at(1, 1), at(8, 3)));
+        for name in ["", ":", "A1:", ":A1", "A1:B2:C3", "A1;B2"] {
+            assert_eq!(Selection::from_a1(name), None, "{name:?}");
+        }
     }
 }

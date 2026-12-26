@@ -1,8 +1,10 @@
 //! Which chunks hold data, where, and their stored totals.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
 
-use spreadsheet_core::{ChunkKey, ChunkShape, ChunkSummary, ChunkTotals, LocalCellPosition};
+use spreadsheet_core::{
+    ChunkKey, ChunkShape, ChunkSummary, ChunkTotals, DimensionAxis, LocalCellPosition,
+};
 
 /// UI-side directory of chunks known to have persisted or pending data, each
 /// with its [`ChunkSummary`] and, when known, its per-column [`ChunkTotals`].
@@ -118,6 +120,47 @@ impl ChunkDirectory {
     /// Iterates allocated chunks and their summaries in key order.
     pub fn iter(&self) -> impl Iterator<Item = (&ChunkKey, &ChunkSummary)> {
         self.chunks.iter().map(|(key, entry)| (key, &entry.summary))
+    }
+
+    /// Walks the chunks that share block `cross` on the other axis, from block
+    /// `from` to block `to` (either way), and returns the first stored one.
+    #[must_use]
+    pub fn nearest(&self, axis: DimensionAxis, cross: u64, from: u64, to: u64) -> Option<u64> {
+        let forward = from <= to;
+        if axis == DimensionAxis::Column {
+            let (first, last) = (from.min(to), from.max(to));
+            let mut line = self
+                .chunks
+                .range(ChunkKey::new(cross, first)..=ChunkKey::new(cross, last));
+            let chunk = if forward {
+                line.next()
+            } else {
+                line.next_back()
+            };
+            return chunk.map(|(key, _)| key.column_block);
+        }
+        // Keys are in row order, so chunks of other columns lie in between:
+        // skip them one row block at a time.
+        let mut block = from;
+        while if forward { block <= to } else { block >= to } {
+            let (first, last) = (block.min(to), block.max(to));
+            let mut between = self
+                .chunks
+                .range(ChunkKey::new(first, cross)..=ChunkKey::new(last, cross));
+            let (key, _) = if forward {
+                between.next()?
+            } else {
+                between.next_back()?
+            };
+            block = match key.column_block.cmp(&cross) {
+                Ordering::Equal => return Some(key.row_block),
+                Ordering::Less if forward => key.row_block,
+                Ordering::Greater if forward => key.row_block + 1,
+                Ordering::Greater => key.row_block,
+                Ordering::Less => key.row_block.checked_sub(1)?,
+            };
+        }
+        None
     }
 
     /// Iterates allocated chunks whose row block is in `first..=last`.

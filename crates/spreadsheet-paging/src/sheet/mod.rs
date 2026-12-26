@@ -4,6 +4,7 @@
 mod aggregate;
 mod cache;
 mod edit;
+mod jump;
 mod loading;
 mod open;
 mod structure;
@@ -12,6 +13,8 @@ mod writeback;
 
 #[cfg(test)]
 mod tests;
+
+pub use jump::{Jump, JumpStep};
 
 use std::{
     collections::{HashMap, HashSet},

@@ -34,7 +34,7 @@ mod sheet;
 mod types;
 
 pub use directory::ChunkDirectory;
-pub use sheet::VirtualSheet;
+pub use sheet::{Jump, JumpStep, VirtualSheet};
 pub use types::{
     CacheConfig, CellAvailability, CellChange, ChunkCacheStats, LoadPlan, MutationOutcome,
     PrepareRegionStats, RangeAggregate, ReclaimStep, StructureEdit, WritebackPlan,

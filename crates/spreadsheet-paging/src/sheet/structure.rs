@@ -7,31 +7,12 @@ impl VirtualSheet {
     /// a custom size. Derived from chunk summaries; never loads a chunk.
     #[must_use]
     pub fn content_end(&self, axis: DimensionAxis) -> u64 {
-        let rows_per_chunk = u64::from(self.chunk_shape.rows);
-        let columns_per_chunk = u64::from(self.chunk_shape.columns);
-        let mut end = 0_u64;
-        for (key, summary) in self.directory.iter() {
-            if summary.cells == 0 {
-                continue;
-            }
-            let row_base = key.row_block.saturating_mul(rows_per_chunk);
-            let column_base = key.column_block.saturating_mul(columns_per_chunk);
-            let row_last = self.rows.last_visible_in(
-                row_base.saturating_add(u64::from(summary.first_row)),
-                row_base.saturating_add(u64::from(summary.last_row)),
-            );
-            let column_last = self.columns.last_visible_in(
-                column_base.saturating_add(u64::from(summary.first_column)),
-                column_base.saturating_add(u64::from(summary.last_column)),
-            );
-            let (own, other) = match axis {
-                DimensionAxis::Row => (row_last, column_last),
-                DimensionAxis::Column => (column_last, row_last),
-            };
-            if let (Some(last), Some(_)) = (own, other) {
-                end = end.max(last.saturating_add(1));
-            }
-        }
+        let mut end = self
+            .directory
+            .iter()
+            .filter_map(|(key, summary)| self.last_index_of(axis, key, summary))
+            .max()
+            .map_or(0, |last| last.saturating_add(1));
         let (map, overrides) = match axis {
             DimensionAxis::Row => (&self.rows, self.dimensions.rows().overrides()),
             DimensionAxis::Column => (&self.columns, self.dimensions.columns().overrides()),
@@ -42,6 +23,49 @@ impl VirtualSheet {
             }
         }
         end
+    }
+
+    /// Returns the last visible index a chunk's bounds reach on `axis`, or
+    /// `None` if none of its cells can be visible.
+    pub(super) fn last_index_of(
+        &self,
+        axis: DimensionAxis,
+        key: &ChunkKey,
+        summary: &ChunkSummary,
+    ) -> Option<u64> {
+        if summary.cells == 0 {
+            return None;
+        }
+        let rows = self.row_ids(key, summary);
+        let columns = self.column_ids(key, summary);
+        let row = self.rows.last_visible_in(rows.0, rows.1)?;
+        let column = self.columns.last_visible_in(columns.0, columns.1)?;
+        Some(match axis {
+            DimensionAxis::Row => row,
+            DimensionAxis::Column => column,
+        })
+    }
+
+    /// First and last row ID within a chunk's bounds.
+    pub(super) fn row_ids(&self, key: &ChunkKey, summary: &ChunkSummary) -> (u64, u64) {
+        let base = key
+            .row_block
+            .saturating_mul(u64::from(self.chunk_shape.rows));
+        (
+            base.saturating_add(u64::from(summary.first_row)),
+            base.saturating_add(u64::from(summary.last_row)),
+        )
+    }
+
+    /// First and last column ID within a chunk's bounds.
+    pub(super) fn column_ids(&self, key: &ChunkKey, summary: &ChunkSummary) -> (u64, u64) {
+        let base = key
+            .column_block
+            .saturating_mul(u64::from(self.chunk_shape.columns));
+        (
+            base.saturating_add(u64::from(summary.first_column)),
+            base.saturating_add(u64::from(summary.last_column)),
+        )
     }
 
     /// Inserts `count` empty rows or columns at visible index `at`.

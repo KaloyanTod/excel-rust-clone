@@ -39,6 +39,6 @@ pub use protocol::{
     CloseState, CommandSeq, EngineCommand, EngineEvent, EngineState, Geometry, UNREADABLE_STATUS,
     ViewChunk,
 };
-pub use selection::Selection;
+pub use selection::{Arrow, Selection};
 pub use stats::{Coverage, SelectionStats};
 pub use view::{SheetView, ViewAvailability, ViewCache};
