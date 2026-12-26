@@ -24,8 +24,10 @@ the [README](../README.md). Together they replace the conversation that produced
 
 ## Where things stand
 
-Branch `claude/cool-gates-82jgds`, pushed and merged to `main`. Latest work:
+Branch `claude/cool-gates-82jgds`, pushed. Latest work:
 
+- navigation: Ctrl+Arrow with the data's edge as its limit, and a name box that goes to a typed cell
+  (on the branch, not merged to `main` yet);
 - scaling and robustness fixes before stage 4: chunk loads skipped by a saturated plan are requested
   once reads free up; opening lists chunks from the index; decoded chunks take 25 instead of 58 bytes
   per dense cell; a dead engine or storage thread is reported and the window can close; holding a
@@ -40,7 +42,7 @@ Branch `claude/cool-gates-82jgds`, pushed and merged to `main`. Latest work:
   chunk index (`dea771b`); selection totals in the status bar (`d8dcb05`).
 - `04a59d0` stage 1: permanent row/column IDs, data bounds, Excel-style insert/delete.
 
-238 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean. CI
+273 tests pass; formatting, clippy with `-D warnings`, and rustdoc are clean. CI
 (`.github/workflows/ci.yml`) runs the same commands on every push.
 
 ### Crates
@@ -92,6 +94,17 @@ Stage 3:
   view against the engine after every step. `session/tests/threaded.rs` runs both threads on a
   real file.
 
+Navigation:
+
+- `Jump` and `VirtualSheet::jump_step` (`sheet/jump.rs`): the search for a Ctrl+Arrow target. It keeps
+  its place, so the chunks it asks for load and leave one by one. Stored totals answer for full and
+  empty columns, so a billion filled rows take about 0.1 s and no loads.
+- `EngineCommand::Jump` runs in the command queue, after the edits sent before it.
+  `EngineEvent::Jumped` carries the target; the screen owns the selection.
+- `WorkbookSession::input(GridInput)` (`session/input.rs`) takes every key press on the grid and holds
+  back keys that follow a waiting jump or edit. `go_to` selects a typed name.
+- `CellPosition::from_a1` and `Selection::from_a1` read names; stage 4's parser can use them.
+
 ## Next: stage 4, formulas
 
 Follow "Stage 4 specification" in the design document. Its decisions are made; do not reopen
@@ -129,8 +142,7 @@ shows `#CYCLE!`; a filled-down column of formulas stores as runs.
 
 Also pending:
 
-- jump navigation (a Go To box, Ctrl+Arrow, Page Up/Down) and scrollbars sized to the used range:
-  far rows can only be reached by scrolling;
+- Page Up/Down, Home/End, and scrollbars sized to the used range;
 - paste and a basic CSV import: typing is the only way to get data in, and formulas need data;
 - compaction of fragmented row/column maps;
 - whole-row and whole-column selection from the headers.
@@ -231,8 +243,15 @@ DISPLAY=:99 EXCEL_RUST_WORKBOOK=/tmp/w.redb target/debug/desktop-app &
 - A worker that panics must drop the database while unwinding; dropping it later lets redb commit
   state the panic interrupted.
 - On Windows the app can be tested off-screen: move the window to x = -6000 with `SetWindowPos`, post
-  key messages to its handle, and capture it with `PrintWindow(…, 2)`. Posted mouse input does not
-  work there, so test mouse behaviour headlessly (`Track` in `app/scrollbar.rs`).
+  key messages to its handle, and capture it with `PrintWindow(…, 2)`. Wait 30 ms between key-down and
+  key-up, or no text arrives. For Ctrl, set the key state with `AttachThreadInput` and
+  `SetKeyboardState`. Tab reaches the menus, the name box and the formula bar. Posted mouse input does
+  not work there, so test mouse behaviour headlessly (`Track` in `app/scrollbar.rs`, `Screen` in
+  `app/name_box.rs`).
+- egui's `Response::has_focus` is false while another window is in front. Use
+  `memory.has_focus(id)` to decide whether a text field is still being edited.
+- Key presses must go through `WorkbookSession::input`. A key that acts at once can hit the wrong cell
+  while a jump is still waiting for a chunk.
 - The app takes 3 to 5 seconds to show its window under Xvfb (software Vulkan); wait about 7
   seconds before `xdotool search`.
 - `cargo fmt --all` fails while a crate still declares a module whose file was moved away.

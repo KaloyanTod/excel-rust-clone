@@ -54,6 +54,7 @@ impl SpreadsheetApp {
             drag_selecting: false,
             focused_editor: None,
             return_focus_to_grid: false,
+            name_box: NameBox::default(),
             horizontal_scrollbar: InfiniteScrollbarState::default(),
             vertical_scrollbar: InfiniteScrollbarState::default(),
             exit_sent: false,

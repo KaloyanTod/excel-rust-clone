@@ -87,6 +87,13 @@ Judge opening speed with a release build. In debug builds redb walks the whole f
 - Click a cell to select it; Shift+click or drag to select a range.
 - Arrow keys move the selection from anywhere outside an active text editor; Shift+arrows extend
   it. Enter also moves down while the grid has focus.
+- Ctrl/Cmd+arrow jumps as in Excel: to the end of a block of filled cells, or over a gap to the
+  next filled cell. With nothing left in that direction it stops at the last row or column that
+  holds data anywhere on the sheet, or at the first one. Adding Shift extends the selection.
+- Type a cell (`CN100`) or a range (`A1:C9`) into the box in the upper left and press Enter to go
+  there. Escape leaves the box.
+- Keys pressed while a jump or an edit waits for cells to load act once it is done, in order.
+  Escape or a click drops them.
 - Double-click, press F2, or type printable text to edit the active cell.
 - Enter commits an in-cell edit and moves down; Escape cancels.
 - Delete or Backspace clears every populated cell in the selection as one undoable step.

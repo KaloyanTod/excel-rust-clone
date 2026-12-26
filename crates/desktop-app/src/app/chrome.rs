@@ -5,10 +5,14 @@ use super::*;
 impl SpreadsheetApp {
     pub(super) fn formula_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.add_sized(
-                [96.0, 24.0],
-                egui::Label::new(selection_label(self.session.selection())).selectable(false),
-            );
+            let selection = selection_label(self.session.selection());
+            let session = &mut self.session;
+            if self
+                .name_box
+                .show(ui, &selection, |name| session.go_to(name))
+            {
+                self.return_focus_to_grid = true;
+            }
             ui.separator();
             ui.label("fx");
             let editing = self.session.editing();

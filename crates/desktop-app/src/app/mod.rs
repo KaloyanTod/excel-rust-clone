@@ -6,6 +6,7 @@
 mod chrome;
 mod grid;
 mod keys;
+mod name_box;
 mod scrollbar;
 mod startup;
 
@@ -15,15 +16,16 @@ use std::{
 };
 
 use eframe::egui;
-use spreadsheet_core::{CellPosition, EngineEvent, Selection, SheetView};
+use spreadsheet_core::{Arrow, CellPosition, EngineEvent, Selection, SheetView};
 use spreadsheet_engine::{EngineConfig, EngineHandle, StorageStart, spawn_engine};
 use spreadsheet_renderer::{
     CELL_TEXT_PADDING, GridOverlay, RendererController, ResizeHandle, cell_font, column_label,
 };
-use spreadsheet_session::{CloseState, EditTarget, WorkbookSession};
+use spreadsheet_session::{CloseState, EditTarget, GridInput, WorkbookSession};
 use spreadsheet_storage::spawn_native_worker_for_path;
 
 use grid::ResizeSession;
+use name_box::NameBox;
 use scrollbar::{InfiniteScrollbarState, SCROLLBAR_THICKNESS};
 
 const STATUS_HEIGHT: f32 = 24.0;
@@ -38,6 +40,7 @@ pub struct SpreadsheetApp {
     drag_selecting: bool,
     focused_editor: Option<CellPosition>,
     return_focus_to_grid: bool,
+    name_box: NameBox,
     horizontal_scrollbar: InfiniteScrollbarState,
     vertical_scrollbar: InfiniteScrollbarState,
     exit_sent: bool,

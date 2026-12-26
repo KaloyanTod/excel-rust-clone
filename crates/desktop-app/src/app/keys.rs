@@ -2,19 +2,6 @@
 
 use super::*;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Navigation {
-    /// Rows, columns, and whether to extend the selection.
-    Move(i64, i64, bool),
-    Edit,
-    Clear,
-    Replace(String),
-    Undo,
-    Redo,
-    InsertRows,
-    DeleteRows,
-}
-
 impl SpreadsheetApp {
     pub(super) fn keyboard(&mut self, ui: &egui::Ui, grid_has_focus: bool) {
         if self.session.editing().is_some()
@@ -23,20 +10,8 @@ impl SpreadsheetApp {
         {
             return;
         }
-        match ui.input_mut(|input| take_navigation(input, grid_has_focus)) {
-            Some(Navigation::Move(rows, columns, extend)) => {
-                self.session.move_selection(rows, columns, extend);
-            }
-            Some(Navigation::Edit) => self.session.begin_edit(EditTarget::Cell, None),
-            Some(Navigation::Clear) => self.session.clear_selection(),
-            Some(Navigation::Replace(text)) => {
-                self.session.begin_edit(EditTarget::Cell, Some(text));
-            }
-            Some(Navigation::Undo) => self.session.undo(),
-            Some(Navigation::Redo) => self.session.redo(),
-            Some(Navigation::InsertRows) => self.session.insert_rows(),
-            Some(Navigation::DeleteRows) => self.session.delete_rows(),
-            None => {}
+        if let Some(input) = ui.input_mut(|input| take_navigation(input, grid_has_focus)) {
+            self.session.input(input);
         }
     }
 }
@@ -48,7 +23,7 @@ impl SpreadsheetApp {
 pub(super) fn take_navigation(
     input: &mut egui::InputState,
     grid_has_focus: bool,
-) -> Option<Navigation> {
+) -> Option<GridInput> {
     use egui::{Key, Modifiers};
 
     const ARROWS: [(Key, i64, i64); 4] = [
@@ -60,41 +35,57 @@ pub(super) fn take_navigation(
     if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
         || input.consume_key(Modifiers::COMMAND, Key::Y)
     {
-        return Some(Navigation::Redo);
+        return Some(GridInput::Redo);
     }
     if input.consume_key(Modifiers::COMMAND, Key::Z) {
-        return Some(Navigation::Undo);
+        return Some(GridInput::Undo);
     }
     // Excel: Ctrl++ (Ctrl+Shift+= on most layouts) inserts, Ctrl+- deletes.
     if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals)
         || input.consume_key(Modifiers::COMMAND, Key::Plus)
     {
-        return Some(Navigation::InsertRows);
+        return Some(GridInput::InsertRows);
     }
     if input.consume_key(Modifiers::COMMAND, Key::Minus) {
-        return Some(Navigation::DeleteRows);
+        return Some(GridInput::DeleteRows);
+    }
+    for (key, arrow) in [
+        (Key::ArrowUp, Arrow::Up),
+        (Key::ArrowDown, Arrow::Down),
+        (Key::ArrowLeft, Arrow::Left),
+        (Key::ArrowRight, Arrow::Right),
+    ] {
+        if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, key) {
+            return Some(GridInput::Jump(arrow, true));
+        }
+        if input.consume_key(Modifiers::COMMAND, key) {
+            return Some(GridInput::Jump(arrow, false));
+        }
     }
     for (key, rows, columns) in ARROWS {
         if input.consume_key(Modifiers::SHIFT, key) {
-            return Some(Navigation::Move(rows, columns, true));
+            return Some(GridInput::Move(rows, columns, true));
         }
     }
     for (key, rows, columns) in ARROWS {
         if input.consume_key(Modifiers::NONE, key) {
-            return Some(Navigation::Move(rows, columns, false));
+            return Some(GridInput::Move(rows, columns, false));
         }
+    }
+    if input.consume_key(Modifiers::NONE, Key::Escape) {
+        return Some(GridInput::Cancel);
     }
     if !grid_has_focus {
         return None;
     }
     if input.consume_key(Modifiers::NONE, Key::Enter) {
-        Some(Navigation::Move(1, 0, false))
+        Some(GridInput::Move(1, 0, false))
     } else if input.consume_key(Modifiers::NONE, Key::F2) {
-        Some(Navigation::Edit)
+        Some(GridInput::Edit)
     } else if input.consume_key(Modifiers::NONE, Key::Backspace)
         || input.consume_key(Modifiers::NONE, Key::Delete)
     {
-        Some(Navigation::Clear)
+        Some(GridInput::Clear)
     } else if input.modifiers.command {
         None
     } else {
@@ -110,7 +101,7 @@ pub(super) fn take_navigation(
                 _ => None,
             })
             .collect::<String>();
-        (!typed.is_empty()).then_some(Navigation::Replace(typed))
+        (!typed.is_empty()).then_some(GridInput::Replace(typed))
     }
 }
 
@@ -123,7 +114,7 @@ mod tests {
         key: egui::Key,
         modifiers: egui::Modifiers,
         grid_has_focus: bool,
-    ) -> Option<Navigation> {
+    ) -> Option<GridInput> {
         let context = egui::Context::default();
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
@@ -146,10 +137,10 @@ mod tests {
     #[test]
     fn arrow_navigation_does_not_require_grid_focus() {
         for (key, expected) in [
-            (egui::Key::ArrowUp, Navigation::Move(-1, 0, false)),
-            (egui::Key::ArrowDown, Navigation::Move(1, 0, false)),
-            (egui::Key::ArrowLeft, Navigation::Move(0, -1, false)),
-            (egui::Key::ArrowRight, Navigation::Move(0, 1, false)),
+            (egui::Key::ArrowUp, GridInput::Move(-1, 0, false)),
+            (egui::Key::ArrowDown, GridInput::Move(1, 0, false)),
+            (egui::Key::ArrowLeft, GridInput::Move(0, -1, false)),
+            (egui::Key::ArrowRight, GridInput::Move(0, 1, false)),
         ] {
             assert_eq!(navigate(key, egui::Modifiers::NONE, false), Some(expected));
         }
@@ -159,11 +150,11 @@ mod tests {
     fn shift_arrows_extend_the_selection() {
         assert_eq!(
             navigate(egui::Key::ArrowDown, egui::Modifiers::SHIFT, false),
-            Some(Navigation::Move(1, 0, true))
+            Some(GridInput::Move(1, 0, true))
         );
         assert_eq!(
             navigate(egui::Key::ArrowLeft, egui::Modifiers::SHIFT, true),
-            Some(Navigation::Move(0, -1, true))
+            Some(GridInput::Move(0, -1, true))
         );
     }
 
@@ -171,7 +162,7 @@ mod tests {
     fn undo_and_redo_shortcuts_are_distinguished() {
         assert_eq!(
             navigate(egui::Key::Z, egui::Modifiers::COMMAND, false),
-            Some(Navigation::Undo)
+            Some(GridInput::Undo)
         );
         assert_eq!(
             navigate(
@@ -179,11 +170,11 @@ mod tests {
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 false
             ),
-            Some(Navigation::Redo)
+            Some(GridInput::Redo)
         );
         assert_eq!(
             navigate(egui::Key::Y, egui::Modifiers::COMMAND, false),
-            Some(Navigation::Redo)
+            Some(GridInput::Redo)
         );
     }
 
@@ -195,15 +186,15 @@ mod tests {
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 false
             ),
-            Some(Navigation::InsertRows)
+            Some(GridInput::InsertRows)
         );
         assert_eq!(
             navigate(egui::Key::Plus, egui::Modifiers::COMMAND, false),
-            Some(Navigation::InsertRows)
+            Some(GridInput::InsertRows)
         );
         assert_eq!(
             navigate(egui::Key::Minus, egui::Modifiers::COMMAND, false),
-            Some(Navigation::DeleteRows)
+            Some(GridInput::DeleteRows)
         );
     }
 
@@ -211,7 +202,7 @@ mod tests {
     fn delete_clears_only_when_the_grid_has_focus() {
         assert_eq!(
             navigate(egui::Key::Delete, egui::Modifiers::NONE, true),
-            Some(Navigation::Clear)
+            Some(GridInput::Clear)
         );
         assert_eq!(
             navigate(egui::Key::Delete, egui::Modifiers::NONE, false),
@@ -234,6 +225,34 @@ mod tests {
             navigation = ui.input_mut(|input| take_navigation(input, true));
         });
         output.drop_without_applying_deltas();
-        assert_eq!(navigation, Some(Navigation::Replace("hi".to_owned())));
+        assert_eq!(navigation, Some(GridInput::Replace("hi".to_owned())));
+    }
+
+    #[test]
+    fn ctrl_arrows_jump_and_shift_extends_the_jump() {
+        use spreadsheet_core::Arrow::{Down, Left, Right, Up};
+        for (key, arrow) in [
+            (egui::Key::ArrowUp, Up),
+            (egui::Key::ArrowDown, Down),
+            (egui::Key::ArrowLeft, Left),
+            (egui::Key::ArrowRight, Right),
+        ] {
+            assert_eq!(
+                navigate(key, egui::Modifiers::COMMAND, false),
+                Some(GridInput::Jump(arrow, false))
+            );
+            assert_eq!(
+                navigate(key, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, true),
+                Some(GridInput::Jump(arrow, true))
+            );
+        }
+    }
+
+    #[test]
+    fn escape_cancels_waiting_input() {
+        assert_eq!(
+            navigate(egui::Key::Escape, egui::Modifiers::NONE, true),
+            Some(GridInput::Cancel)
+        );
     }
 }
