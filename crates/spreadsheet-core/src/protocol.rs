@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::{
-    AxisMap, Cell, CellId, CellPosition, CellRegion, ChunkKey, ChunkShape, DecodedChunk,
+    Arrow, AxisMap, Cell, CellId, CellPosition, CellRegion, ChunkKey, ChunkShape, DecodedChunk,
     DimensionAxis, Selection, SelectionStats, SheetDimensions,
 };
 
@@ -62,6 +62,15 @@ pub enum EngineCommand {
         axis: DimensionAxis,
         at: u64,
         count: u64,
+        geometry: u64,
+    },
+    /// Finds the cell Ctrl+Arrow goes to from `from`. It waits its turn among
+    /// the document commands, so it sees the edits sent before it. Answered by
+    /// [`EngineEvent::Jumped`], unless it is refused.
+    Jump {
+        seq: CommandSeq,
+        from: CellPosition,
+        arrow: Arrow,
         geometry: u64,
     },
     /// Sets the size of one row or column, named by ID.
@@ -167,6 +176,11 @@ pub enum EngineEvent {
     Cells(Vec<(CellId, Option<Cell>)>),
     /// Every command up to this sequence number is finished.
     Done(CommandSeq),
+    /// Where the [`EngineCommand::Jump`] with this sequence number goes.
+    Jumped {
+        seq: CommandSeq,
+        position: CellPosition,
+    },
     /// Select this (after undo or redo) and show its active cell.
     Select(Selection),
     Status(String),

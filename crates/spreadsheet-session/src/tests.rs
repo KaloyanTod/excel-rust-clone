@@ -9,8 +9,8 @@ use std::{
 };
 
 use spreadsheet_core::{
-    Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, ErrorKind, LoadedChunk,
-    LocalCellPosition, SHEET_ROWS, SheetView, ViewAvailability,
+    Arrow, Cell, CellPosition, CellRegion, CellValue, ChunkKey, DecodedChunk, ErrorKind,
+    LoadedChunk, LocalCellPosition, SHEET_ROWS, SheetView, ViewAvailability,
 };
 use spreadsheet_engine::{Engine, EngineConfig};
 use spreadsheet_paging::{CacheConfig, CellAvailability, VirtualSheet};
@@ -19,7 +19,9 @@ use spreadsheet_storage::{
     StorageEvent, StoragePort, StorageSubmitError, UnreadableChunk, WriteResult,
 };
 
-use crate::{CloseState, Coverage, EditSession, EditTarget, SelectionStats, WorkbookSession};
+use crate::{
+    CloseState, Coverage, EditSession, EditTarget, GridInput, SelectionStats, WorkbookSession,
+};
 
 #[derive(Clone, Default)]
 struct Recorder {
@@ -124,6 +126,17 @@ impl Harness {
     fn move_selection(&mut self, rows: i64, columns: i64, extend: bool) {
         self.session.move_selection(rows, columns, extend);
         self.pump();
+    }
+
+    fn input(&mut self, input: GridInput) {
+        self.session.input(input);
+        self.pump();
+    }
+
+    fn go_to(&mut self, name: &str) -> bool {
+        let found = self.session.go_to(name);
+        self.pump();
+        found
     }
 
     fn plan_visible_region(&mut self, region: CellRegion) {
@@ -1088,4 +1101,219 @@ fn selection_stats_load_the_stored_chunks_they_need() {
     let stats = session.selection_stats().expect("stats");
     assert_eq!(stats.coverage, Coverage::Complete);
     assert_eq!((stats.totals.cells, stats.totals.sum), (3, 6.0));
+}
+
+const RIGHT: GridInput = GridInput::Jump(Arrow::Right, false);
+const DOWN: GridInput = GridInput::Jump(Arrow::Down, false);
+const ENTER: GridInput = GridInput::Move(1, 0, false);
+
+fn typed(text: &str) -> GridInput {
+    GridInput::Replace(text.to_owned())
+}
+
+#[test]
+fn ctrl_arrow_goes_to_the_last_column_with_data_and_shows_it() {
+    let (mut session, _, _) = open(&[]);
+    for column in 0..3 {
+        type_into(&mut session, CellPosition::new(0, column), "x");
+    }
+    let cn = CellPosition::new(0, 91);
+    type_into(&mut session, CellPosition::new(8, 91), "last");
+    session.select(A1);
+    let _ = session.take_reveal();
+
+    session.input(RIGHT);
+    assert_eq!(session.active_cell(), CellPosition::new(0, 2));
+    assert_eq!(session.take_reveal(), Some(CellPosition::new(0, 2)));
+    session.input(RIGHT);
+    assert_eq!(session.active_cell(), cn, "column CN, where the data ends");
+    session.input(RIGHT);
+    assert_eq!(session.active_cell(), cn, "and no further");
+    session.input(GridInput::Jump(Arrow::Left, false));
+    session.input(GridInput::Jump(Arrow::Left, false));
+    assert_eq!(session.active_cell(), A1);
+}
+
+#[test]
+fn ctrl_shift_arrow_extends_the_selection() {
+    let (mut session, _, _) = open(&[]);
+    for row in 0..4 {
+        type_into(&mut session, CellPosition::new(row, 1), "5");
+    }
+    session.select(CellPosition::new(0, 1));
+    session.input(GridInput::Jump(Arrow::Down, true));
+    assert_eq!(session.active_cell(), CellPosition::new(0, 1), "stays");
+    let stats = session.selection_stats().expect("a range");
+    assert_eq!((stats.totals.cells, stats.totals.sum), (4, 20.0));
+    assert_eq!(session.take_reveal(), Some(CellPosition::new(3, 1)));
+
+    // It goes on from the corner that moved.
+    type_into(&mut session, CellPosition::new(9, 1), "5");
+    session.select(CellPosition::new(0, 1));
+    session.input(GridInput::Jump(Arrow::Down, true));
+    session.input(GridInput::Jump(Arrow::Down, true));
+    let stats = session.selection_stats().expect("a range");
+    assert_eq!(stats.totals.cells, 5);
+}
+
+#[test]
+fn two_jumps_pressed_before_the_first_answer_both_count() {
+    let (mut session, _, _) = open(&[]);
+    for column in [0, 1, 5] {
+        type_into(&mut session, CellPosition::new(0, column), "x");
+    }
+    session.select(A1);
+    session.session.input(RIGHT);
+    session.session.input(RIGHT);
+    session.pump();
+    assert_eq!(session.active_cell(), CellPosition::new(0, 5));
+}
+
+/// A session whose only chunk, with A1:A3 filled, has not loaded yet, and the
+/// event that loads it.
+fn open_unloaded() -> (Harness, StorageEvent, Instant) {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    session.plan_visible_region(visible(A1));
+    let requests = load_requests(&recorder.take());
+    let (request_id, view_epoch, _) = requests[0].clone();
+    let data = chunk_with(&[0, 1, 2].map(|row| (LocalCellPosition::new(row, 0), "old")));
+    let batch = LoadedBatch {
+        chunks: vec![LoadedChunk {
+            key,
+            data: Some(data),
+        }],
+        unreadable: Vec::new(),
+    };
+    (session, loaded(request_id, view_epoch, Ok(batch)), now)
+}
+
+#[test]
+fn keys_pressed_during_a_jump_act_where_it_ends() {
+    let (mut session, load, now) = open_unloaded();
+    // Ctrl+Down, Down, "12", Enter: append below the data, faster than disk.
+    for input in [DOWN, ENTER, typed("1"), typed("2"), ENTER] {
+        session.input(input);
+    }
+    assert_eq!(session.active_cell(), A1);
+    assert!(session.editing().is_none());
+
+    session.handle_storage_event(load, now);
+    assert_eq!(session.active_cell(), CellPosition::new(4, 0));
+    assert_eq!(
+        session.sheet().cell(CellPosition::new(3, 0)),
+        Some(&Cell::new(CellValue::Number(12.0)))
+    );
+    assert_eq!(session.sheet().cell(A1), Some(&text("old")), "untouched");
+}
+
+#[test]
+fn a_key_that_clears_waits_for_the_jump_too() {
+    let (mut session, load, now) = open_unloaded();
+    session.input(DOWN);
+    session.input(GridInput::Clear);
+    session.handle_storage_event(load, now);
+    assert_eq!(session.active_cell(), A3);
+    assert_eq!(session.sheet().cell(A3), None);
+    assert_eq!(session.sheet().cell(A1), Some(&text("old")));
+}
+
+const A3: CellPosition = CellPosition::new(2, 0);
+
+#[test]
+fn text_typed_into_a_loading_cell_survives_enter() {
+    let (mut session, load, now) = open_unloaded();
+    session.input(typed("7"));
+    session.input(ENTER);
+    session.handle_storage_event(load, now);
+    assert_eq!(
+        session.sheet().cell(A1),
+        Some(&Cell::new(CellValue::Number(7.0)))
+    );
+    assert_eq!(session.active_cell(), CellPosition::new(1, 0));
+}
+
+#[test]
+fn a_click_or_escape_drops_the_jump_and_the_keys_after_it() {
+    for escape in [false, true] {
+        let (mut session, load, now) = open_unloaded();
+        session.input(DOWN);
+        session.input(typed("lost"));
+        let expected = if escape {
+            session.input(GridInput::Cancel);
+            A1
+        } else {
+            session.select(B2);
+            B2
+        };
+        session.handle_storage_event(load, now);
+        assert_eq!(session.active_cell(), expected, "escape: {escape}");
+        assert!(session.editing().is_none());
+
+        // And the keyboard works on.
+        session.input(ENTER);
+        assert_eq!(session.active_cell().row, expected.row + 1);
+    }
+}
+
+#[test]
+fn a_jump_into_unreadable_cells_leaves_the_keyboard_working() {
+    let key = ChunkKey::new(0, 0);
+    let (mut session, recorder, now) = open(&[key]);
+    session.plan_visible_region(visible(A1));
+    let (request_id, view_epoch, _) = load_requests(&recorder.take())[0].clone();
+    session.input(DOWN);
+    let batch = LoadedBatch {
+        chunks: Vec::new(),
+        unreadable: vec![UnreadableChunk {
+            key,
+            error: StorageError::Codec("bad bytes".to_owned()),
+        }],
+    };
+    session.handle_storage_event(loaded(request_id, view_epoch, Ok(batch)), now);
+    assert_eq!(session.active_cell(), A1);
+    assert!(session.status().contains("could not be read"));
+    session.input(ENTER);
+    assert_eq!(session.active_cell(), CellPosition::new(1, 0));
+}
+
+#[test]
+fn go_to_selects_and_shows_the_named_cell() {
+    let (mut session, _, _) = open(&[]);
+    assert!(session.go_to("cn100"));
+    let cn100 = CellPosition::new(99, 91);
+    assert_eq!(session.active_cell(), cn100);
+    assert_eq!(session.take_reveal(), Some(cn100));
+
+    type_into(&mut session, C3, "4");
+    assert!(session.go_to("B2:D9"));
+    assert_eq!(session.active_cell(), B2);
+    assert_eq!(session.selection_stats().expect("a range").totals.cells, 1);
+}
+
+#[test]
+fn go_to_ignores_names_of_no_cell() {
+    let (mut session, _, _) = open(&[]);
+    session.select(B2);
+    let _ = session.take_reveal();
+    for name in ["", "hello", "A0", "ZZZZZZZZZZZZZZZZ1"] {
+        assert!(!session.go_to(name), "{name:?}");
+    }
+    assert_eq!(session.active_cell(), B2);
+    assert_eq!(session.take_reveal(), None);
+}
+
+#[test]
+fn go_to_commits_the_open_editor_and_drops_a_waiting_jump() {
+    let (mut session, _, _) = open(&[]);
+    session.begin_edit(EditTarget::Cell, Some("kept".to_owned()));
+    assert!(session.go_to("C3"));
+    assert_eq!(session.sheet().cell(A1), Some(&text("kept")));
+    assert_eq!(session.active_cell(), C3);
+
+    let (mut session, load, now) = open_unloaded();
+    session.input(DOWN);
+    assert!(session.go_to("C3"));
+    session.handle_storage_event(load, now);
+    assert_eq!(session.active_cell(), C3);
 }

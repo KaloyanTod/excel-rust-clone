@@ -29,6 +29,11 @@ pub(super) enum Op {
         geometry: u64,
     },
     History(Direction),
+    /// Changes nothing, but waits its turn to see the edits before it.
+    Jump {
+        jump: Jump,
+        geometry: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -42,9 +47,13 @@ pub(super) struct Queued {
 /// What the command at the front of the queue needs.
 pub(super) enum Step {
     Run,
+    /// The jump is over, and this is where it goes.
+    Jumped(CellPosition),
     Wait(Vec<ChunkKey>),
     Refuse(Option<String>),
 }
+
+const LOADING: &str = "Loading cells...";
 
 /// Status shown when a command was issued against row and column maps that
 /// changed before the engine received it.
@@ -68,31 +77,44 @@ impl Engine {
     /// Runs queued commands in order until one must wait for chunks.
     pub(super) fn process_queue(&mut self) {
         while self.sheet.is_open() {
-            let Some(front) = self.queue.front() else {
+            let Some(mut queued) = self.queue.pop_front() else {
                 break;
             };
-            match self.step(&front.op) {
+            match self.step(&mut queued.op) {
                 Step::Wait(keys) => {
-                    let front = self.queue.front_mut().expect("front exists");
-                    if front.pins.is_empty() {
+                    let new = queued.pins != keys;
+                    if new {
                         for key in &keys {
                             self.sheet.pin_chunk(*key);
                         }
-                        front.pins = keys;
+                        // A jump is done with the chunk it waited for before.
+                        for key in std::mem::replace(&mut queued.pins, keys) {
+                            self.sheet.unpin_chunk(key);
+                        }
+                    }
+                    self.queue.push_front(queued);
+                    if new {
                         self.plan_view();
                     }
-                    self.status = "Loading cells...".to_owned();
+                    self.status = LOADING.to_owned();
                     break;
                 }
                 Step::Refuse(message) => {
-                    let queued = self.queue.pop_front().expect("front exists");
                     if let Some(message) = message {
                         self.status = message;
                     }
                     self.finish_queued(queued);
                 }
+                Step::Jumped(position) => {
+                    self.loading_ended();
+                    self.events.push(EngineEvent::Jumped {
+                        seq: queued.seq,
+                        position,
+                    });
+                    self.finish_queued(queued);
+                }
                 Step::Run => {
-                    let queued = self.queue.pop_front().expect("front exists");
+                    self.loading_ended();
                     self.run(queued.op.clone());
                     self.finish_queued(queued);
                 }
@@ -108,7 +130,13 @@ impl Engine {
         self.events.push(EngineEvent::Done(queued.seq));
     }
 
-    pub(super) fn step(&self, op: &Op) -> Step {
+    fn loading_ended(&mut self) {
+        if self.status == LOADING {
+            self.status = "Ready".to_owned();
+        }
+    }
+
+    pub(super) fn step(&self, op: &mut Op) -> Step {
         match op {
             Op::Edit { cell, .. } => {
                 let Some(position) = self.sheet.position_of(*cell) else {
@@ -138,6 +166,16 @@ impl Engine {
                     Step::Run
                 } else {
                     Step::Refuse(Some(STALE_GEOMETRY.to_owned()))
+                }
+            }
+            Op::Jump { jump, geometry } => {
+                if *geometry != self.geometry_version {
+                    return Step::Refuse(None);
+                }
+                match self.sheet.jump_step(jump) {
+                    Ok(JumpStep::At(position)) => Step::Jumped(position),
+                    Ok(JumpStep::Load(key)) => Step::Wait(vec![key]),
+                    Err(_) => Step::Refuse(Some(UNREADABLE_STATUS.to_owned())),
                 }
             }
             Op::History(direction) => {
@@ -178,9 +216,6 @@ impl Engine {
     }
 
     pub(super) fn run(&mut self, op: Op) {
-        if self.status == "Loading cells..." {
-            self.status = "Ready".to_owned();
-        }
         match op {
             Op::Edit { cell, value } => {
                 let Some(position) = self.sheet.position_of(cell) else {
@@ -210,6 +245,7 @@ impl Engine {
                 ..
             } => self.restructure(axis, kind, at, count),
             Op::History(direction) => self.apply_history(direction),
+            Op::Jump { .. } => {}
         }
     }
 

@@ -1,5 +1,11 @@
 //! [`WorkbookSession`]: the screen's side of the workbook.
 
+mod input;
+
+pub use input::GridInput;
+
+use std::collections::VecDeque;
+
 use spreadsheet_core::{
     Cell, CellPosition, CellRegion, CloseState, CommandSeq, DimensionAxis, EngineCommand,
     EngineEvent, EngineState, Selection, SelectionStats, UNREADABLE_STATUS, ViewAvailability,
@@ -43,6 +49,11 @@ pub struct WorkbookSession {
     editing: Option<EditSession>,
     edit_buffer: String,
     pending_edit: Option<PendingEdit>,
+    /// The Ctrl+Arrow the engine has not answered, and whether it extends the
+    /// selection.
+    jump: Option<(CommandSeq, bool)>,
+    /// Keys pressed after a jump or edit that still waits, in order.
+    waiting: VecDeque<GridInput>,
     commands: Vec<EngineCommand>,
     next_seq: CommandSeq,
     visible: Option<CellRegion>,
@@ -73,6 +84,8 @@ impl WorkbookSession {
             editing: None,
             edit_buffer: String::new(),
             pending_edit: None,
+            jump: None,
+            waiting: VecDeque::new(),
             commands: Vec::new(),
             next_seq: 0,
             visible: None,
@@ -197,6 +210,7 @@ impl WorkbookSession {
             self.apply_event(event);
         }
         self.resume_pending_edit();
+        self.run_waiting();
         self.sync_buffer();
     }
 
@@ -220,7 +234,12 @@ impl WorkbookSession {
             }
             EngineEvent::View { chunks, dropped } => self.view.update_chunks(chunks, &dropped),
             EngineEvent::Cells(changes) => self.view.apply_cells(&changes),
-            EngineEvent::Done(seq) => self.view.done(seq),
+            EngineEvent::Jumped { seq, position } => self.jumped(seq, position),
+            EngineEvent::Done(seq) => {
+                self.view.done(seq);
+                // A refused jump has no other answer.
+                let _ = self.jump.take_if(|(jump, _)| *jump <= seq);
+            }
             EngineEvent::Select(selection) => {
                 self.selection = selection;
                 self.reveal = Some(selection.active());
@@ -281,6 +300,7 @@ impl WorkbookSession {
     /// Commits any edit and asks the engine to save and stop;
     /// [`Self::ready_to_exit`] reports completion.
     pub fn request_close(&mut self) {
+        self.forget_waiting();
         let _ = self.commit_edit(false);
         self.pending_edit = None;
         self.close_requested = true;
@@ -316,6 +336,11 @@ impl WorkbookSession {
     }
 
     fn change_selection(&mut self, selection: Selection, reveal: Option<CellPosition>) {
+        self.forget_waiting();
+        self.set_selection(selection, reveal);
+    }
+
+    fn set_selection(&mut self, selection: Selection, reveal: Option<CellPosition>) {
         if self.state.close != CloseState::Open {
             return;
         }
@@ -334,6 +359,11 @@ impl WorkbookSession {
     /// Starts editing the active cell, optionally replacing its content.
     /// Waits for the cell's value if the engine has not sent it yet.
     pub fn begin_edit(&mut self, target: EditTarget, replacement: Option<String>) {
+        self.forget_waiting();
+        self.start_edit(target, replacement);
+    }
+
+    fn start_edit(&mut self, target: EditTarget, replacement: Option<String>) {
         if !self.accepts_edits() {
             return;
         }
@@ -385,7 +415,7 @@ impl WorkbookSession {
                 if self.status == "Loading cells..." {
                     self.status = "Ready".to_owned();
                 }
-                self.begin_edit(pending.target, pending.replacement);
+                self.start_edit(pending.target, pending.replacement);
             }
         }
     }
@@ -488,6 +518,7 @@ impl WorkbookSession {
         if !self.accepts_edits() || !self.view.is_open() {
             return;
         }
+        self.forget_waiting();
         let _ = self.commit_edit(false);
         self.pending_edit = None;
         let range = self.selection.range();

@@ -21,7 +21,9 @@ use spreadsheet_core::{
     DimensionAxis, EngineCommand, EngineEvent, EngineState, FlushId, RequestId, Selection,
     SelectionStats, SheetError,
 };
-use spreadsheet_paging::{CacheConfig, CellChange, ReclaimStep, StructureEdit, VirtualSheet};
+use spreadsheet_paging::{
+    CacheConfig, CellChange, Jump, JumpStep, ReclaimStep, StructureEdit, VirtualSheet,
+};
 use spreadsheet_storage::{
     LoadedBatch, OpenedWorkbook, StorageCommand, StorageError, StorageEvent, StoragePort,
 };
@@ -265,6 +267,18 @@ impl Engine {
                     kind: Restructure::Delete,
                     at,
                     count,
+                    geometry,
+                },
+            ),
+            EngineCommand::Jump {
+                seq,
+                from,
+                arrow,
+                geometry,
+            } => self.enqueue(
+                seq,
+                Op::Jump {
+                    jump: Jump::new(from, arrow),
                     geometry,
                 },
             ),

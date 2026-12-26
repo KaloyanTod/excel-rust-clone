@@ -1,14 +1,14 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use spreadsheet_core::{
-    Cell, CellId, CellPosition, CellRegion, CellValue, ChunkKey, ChunkShape, Coverage,
+    Arrow, Cell, CellId, CellPosition, CellRegion, CellValue, ChunkKey, ChunkShape, Coverage,
     DecodedChunk, DimensionAxis, EngineCommand, EngineEvent, LoadedChunk, LocalCellPosition,
     Selection, SheetView, ViewChunk,
 };
 use spreadsheet_paging::CacheConfig;
 use spreadsheet_storage::{
     LoadResult, LoadedBatch, OpenResult, OpenedWorkbook, StorageCommand, StorageError,
-    StorageEvent, StoragePort, StorageSubmitError, WriteResult,
+    StorageEvent, StoragePort, StorageSubmitError, UnreadableChunk, WriteResult,
 };
 
 use crate::{Engine, EngineConfig};
@@ -629,4 +629,108 @@ fn a_canceled_close_catches_up_on_the_view() {
         let (_, _, keys) = recorder.last_load().expect("the scrolled view is planned");
         assert_eq!(keys, [ChunkKey::new(2, 0)]);
     }
+}
+
+fn jump(engine: &mut Engine, seq: u64, from: CellPosition, arrow: Arrow) {
+    let geometry = engine.geometry_version();
+    engine.handle_command(EngineCommand::Jump {
+        seq,
+        from,
+        arrow,
+        geometry,
+    });
+}
+
+/// Where jumps went, and which commands finished.
+fn jumped(events: &[EngineEvent]) -> Vec<(u64, CellPosition)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::Jumped { seq, position } => Some((*seq, *position)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_jump_waits_for_the_chunk_it_needs() {
+    let key = ChunkKey::new(0, 0);
+    let (mut engine, recorder) = open(&[key]);
+    view(&mut engine, at(0, 0), Selection::single(at(0, 0)));
+    jump(&mut engine, 1, at(0, 0), Arrow::Down);
+    let events = engine.take_events();
+    assert!(jumped(&events).is_empty() && done(&events).is_empty());
+
+    let cells = [((0, 0), 1.0), ((1, 0), 1.0), ((2, 0), 1.0), ((9, 0), 1.0)];
+    load(&mut engine, &recorder, vec![(key, chunk_with(&cells))]);
+    let events = engine.take_events();
+    assert_eq!(jumped(&events), [(1, at(2, 0))]);
+    assert_eq!(done(&events), [1]);
+}
+
+#[test]
+fn a_jump_loads_the_chunks_it_needs_one_by_one() {
+    // Bounds of these chunks are unknown, so any could hold the last column.
+    let chunks = (0..20)
+        .map(|block| ChunkKey::new(block, 0))
+        .collect::<Vec<_>>();
+    let (mut engine, recorder) = open_with(&chunks, tiny_cache(0));
+    view(&mut engine, top_of(99), Selection::single(top_of(99)));
+    jump(&mut engine, 1, at(1, 0), Arrow::Right);
+    let mut requested = run_storage(&mut engine, &recorder);
+    let events = engine.take_events();
+    assert_eq!(jumped(&events), [(1, at(1, 0))], "all data is in column A");
+    requested.sort_unstable();
+    assert_eq!(requested, chunks, "each once, although none stays cached");
+    assert!(
+        engine.sheet().cache_stats().resident_chunks <= 1,
+        "none stays pinned"
+    );
+}
+
+#[test]
+fn a_jump_sees_the_edits_sent_before_it() {
+    let (mut engine, _) = open(&[]);
+    engine.handle_command(EngineCommand::Edit {
+        seq: 1,
+        cell: CellId::new(4, 91),
+        value: Some(number(1.0)),
+    });
+    jump(&mut engine, 2, at(0, 0), Arrow::Right);
+    assert_eq!(jumped(&engine.take_events()), [(2, at(0, 91))]);
+}
+
+#[test]
+fn a_refused_jump_finishes_without_a_target() {
+    let key = ChunkKey::new(0, 0);
+    let (mut engine, recorder) = open(&[key]);
+    engine.handle_command(EngineCommand::Jump {
+        seq: 1,
+        from: at(0, 0),
+        arrow: Arrow::Down,
+        geometry: engine.geometry_version() + 1,
+    });
+    let events = engine.take_events();
+    assert_eq!((jumped(&events), done(&events)), (vec![], vec![1]));
+
+    view(&mut engine, at(0, 0), Selection::single(at(0, 0)));
+    let (request_id, view_epoch, _) = recorder.last_load().expect("requested");
+    jump(&mut engine, 2, at(0, 0), Arrow::Down);
+    engine.handle_storage_event(
+        StorageEvent::ChunksLoaded(LoadResult {
+            request_id,
+            view_epoch,
+            result: Ok(LoadedBatch {
+                chunks: Vec::new(),
+                unreadable: vec![UnreadableChunk {
+                    key,
+                    error: StorageError::Codec("bad bytes".to_owned()),
+                }],
+            }),
+        }),
+        Instant::now(),
+    );
+    let events = engine.take_events();
+    assert_eq!((jumped(&events), done(&events)), (vec![], vec![2]));
+    assert!(engine.status().contains("could not be read"));
 }

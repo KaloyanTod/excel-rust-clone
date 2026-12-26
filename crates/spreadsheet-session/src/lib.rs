@@ -11,7 +11,7 @@
 
 mod session;
 
-pub use session::{EditSession, EditTarget, WorkbookSession};
+pub use session::{EditSession, EditTarget, GridInput, WorkbookSession};
 pub use spreadsheet_core::{CloseState, Coverage, EngineState, SelectionStats};
 
 #[cfg(test)]
