@@ -14,6 +14,11 @@ Before reading files broadly:
 Use ordinary file search or grep only when the graph cannot answer the question.
 Always specify the current project when multiple repositories are indexed.
 
+## Documentation
+
+`docs/README.md` is the index, with one page per module in `docs/modules`. Keep it in step with the
+code: `python tools/check_docs.py` must pass.
+
 ## Current work
 
 Before starting, read `docs/NEXT_SESSION.md`: it describes the project state, the user's goals,

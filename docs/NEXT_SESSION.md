@@ -24,10 +24,10 @@ the [README](../README.md). Together they replace the conversation that produced
 
 ## Where things stand
 
-Branch `claude/cool-gates-82jgds`, pushed. Latest work:
+Branch `claude/cool-gates-82jgds`, merged to `main` and released to `prod`. Latest work:
 
-- navigation: Ctrl+Arrow with the data's edge as its limit, and a name box that goes to a typed cell
-  (on the branch, not merged to `main` yet);
+- documentation: one page per module in `docs/modules`, comments on every item, `tools/check_docs.py`;
+- navigation: Ctrl+Arrow with the data's edge as its limit, and a name box that goes to a typed cell;
 - scaling and robustness fixes before stage 4: chunk loads skipped by a saturated plan are requested
   once reads free up; opening lists chunks from the index; decoded chunks take 25 instead of 58 bytes
   per dense cell; a dead engine or storage thread is reported and the window can close; holding a
@@ -47,15 +47,7 @@ Branch `claude/cool-gates-82jgds`, pushed. Latest work:
 
 ### Crates
 
-| Crate | Owns |
-|---|---|
-| `spreadsheet-core` | Shared vocabulary: cells and value typing, chunks, `AxisMap`, sizes, `Selection`, chunk summaries and totals, the screen/engine protocol, `core::io` (paged sheet ↔ storage messages), `ViewCache` and `SheetView`. No UI, storage or threads. |
-| `spreadsheet-paging` | `VirtualSheet` in `sheet/{mod,open,cache,edit,loading,writeback,structure,aggregate,view}.rs`, `ChunkDirectory`, plan and stats types. Tests in `sheet/tests/`, grouped the same way. |
-| `spreadsheet-storage` | Codecs in `codec/{metadata,chunk,index}.rs` (metadata schema 2, chunk schema 2 with schema 1 decode, chunk index entries v2 with v1 decode), redb backend on a worker thread, in-memory backend for tests. |
-| `spreadsheet-engine` | `Engine` in `engine/{mod,view,stats,persistence,queue,undo}.rs`: the open workbook, command queue, undo, writeback and backoff, close protocol, reclaimer, view sync, selection totals. `spawn_engine` runs it on a thread. `tests/persistence.rs` drives the paged sheet against real storage. |
-| `spreadsheet-session` | `WorkbookSession`: selection, editor, `ViewCache`, outgoing commands. Depends only on core. |
-| `spreadsheet-renderer` | Viewport, zoom, hit testing, painting the grid with egui shapes. |
-| `desktop-app` | Thin eframe shell in `app/{mod,startup,keys,grid,scrollbar,chrome}.rs`: input → session; session commands → engine thread; engine events → session; painting via renderer. |
+See [the documentation index](README.md): one page per crate, each with a table of its files.
 
 ### Key types
 
@@ -170,35 +162,16 @@ without end.
 - Run the unslop skill (technical-documentation mode, editing only the passages it flags) on new
   documentation if the skill is available.
 
-### Where code goes
+### Where code goes, and what must pass before a commit
 
-The restructure set these rules; keep them so files stay small and crates stay decoupled.
-
-- A type used by more than one crate goes in `spreadsheet-core`; a type only one crate uses
-  stays in that crate. Core never gains storage, threading or UI code.
-- A crate depends on the fewest crates it can. The session and renderer depend only on core; the
-  paging crate plans I/O and depends only on core; only the engine and the app see storage.
-- A large type's methods are split into child modules by concern (`impl` blocks in
-  `sheet/edit.rs`, `engine/queue.rs`, `app/grid.rs`...). The struct and its private types stay in
-  `mod.rs`; children start with `use super::*;` and mark helpers their siblings call
-  `pub(super)`. A private type only one child uses lives in that child.
-- Tests sit beside the behaviour they cover: inline `mod tests` for one file, a `tests/`
-  directory mirroring the modules when a type's tests outgrow one file.
-- Over about 500 production lines, a file is due for a split.
-
-### Validation (all must pass before a commit)
-
-```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-targets
-cargo doc --workspace --no-deps
-```
+See [Development](development.md). Documentation is part of a change: update the page of the module you
+touched and [Walkthroughs](walkthroughs.md) if the path of an action changed. `tools/check_docs.py`
+finds links and names that no longer fit.
 
 ### Commit and push
 
-- Commit on `claude/cool-gates-82jgds` and push there. Use the attribution lines the session
+- Commit on `claude/cool-gates-82jgds` and push there. `main` holds finished work, `prod` the version
+  to use; merge into them only when the user asks (see [Development](development.md#branches-and-releases)). Use the attribution lines the session
   provides. Do not open a pull request unless asked.
 - If a push returns 403, the Claude GitHub App lacks access to the repository: tell the user, who
   can fix it in GitHub settings. Do not retry in a loop.
